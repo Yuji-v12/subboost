@@ -51,6 +51,31 @@ describe("refreshNodeSnapshot", () => {
     expect(result.usedUrlFetch).toBe(true);
   });
 
+  it("returns the smart-match rename needed by relationship reconciliation", async () => {
+    const result = await refreshNodeSnapshot({
+      config: {
+        sources: [{ id: "source", type: "url", content: "https://example.com/sub" }],
+      },
+      urls: [],
+      storedNodes: [
+        {
+          ...node,
+          name: "Old Node",
+          _originName: "Old Node",
+          _sourceIds: ["source"],
+        } as ParsedNode,
+      ],
+      fetchUrlNodes: vi.fn(async () => ({
+        ok: true,
+        nodes: [{ ...node, name: "New Node" }],
+        headers: {},
+      })),
+    });
+
+    expect(result.nodes).toEqual([expect.objectContaining({ name: "New Node", _originName: "New Node" })]);
+    expect(Array.from(result.renameMap ?? [])).toEqual([["Old Node", "New Node"]]);
+  });
+
   it("detaches proxy-provider source nodes and still collects supplemental userinfo", async () => {
     const fetchUrlNodes = vi.fn();
     const fetchUrlUserInfo = vi.fn(async () => ({
@@ -301,6 +326,305 @@ describe("refreshNodeSnapshot", () => {
       id: "stale",
       subscriptionUserInfo: { upload: 1, total: 1024 },
     });
+  });
+
+  it("counts userinfo once when both content headers and userinfoUrl return traffic", async () => {
+    const fetchUrlUserInfo = vi.fn(async () => ({
+      "subscription-userinfo": "upload=2048; download=4096; total=100000",
+      "plan-name": "Supplemental Plan",
+    }));
+
+    const result = await refreshNodeSnapshot({
+      config: {
+        sources: [
+          {
+            id: "url",
+            type: "url",
+            content: "https://url.example.com/sub",
+            userinfoUrl: "https://url.example.com/userinfo",
+          },
+        ],
+      },
+      urls: [],
+      storedNodes: [],
+      fetchUrlNodes: vi.fn(async () => ({
+        ok: true,
+        nodes: [node],
+        headers: {
+          "subscription-userinfo": "upload=1024; download=2048; total=50000",
+          "profile-web-page-url": "https://profile.example.com/",
+        },
+      })),
+      fetchUrlUserInfo,
+    });
+
+    expect(fetchUrlUserInfo).toHaveBeenCalledTimes(1);
+    expect(result.subscriptionInfo).toMatchObject({
+      upload: 2048,
+      download: 4096,
+      total: 100000,
+      planName: "Supplemental Plan",
+      profileWebPageUrl: "https://profile.example.com/",
+    });
+    expect(result.savedSources[0].subscriptionUserInfo).toEqual({
+      upload: 2048,
+      download: 4096,
+      total: 100000,
+    });
+  });
+
+  it("falls back to content userinfo when userinfoUrl fails", async () => {
+    const fetchUrlUserInfo = vi.fn(async () => {
+      throw new Error("userinfo unavailable");
+    });
+
+    const result = await refreshNodeSnapshot({
+      config: {
+        sources: [
+          {
+            id: "url",
+            type: "url",
+            content: "https://url.example.com/sub",
+            userinfoUrl: "https://url.example.com/userinfo",
+          },
+        ],
+      },
+      urls: [],
+      storedNodes: [],
+      fetchUrlNodes: vi.fn(async () => ({
+        ok: true,
+        nodes: [node],
+        headers: { "subscription-userinfo": "upload=1024; download=2048; total=50000" },
+      })),
+      fetchUrlUserInfo,
+    });
+
+    expect(fetchUrlUserInfo).toHaveBeenCalledTimes(1);
+    expect(result.usedUrlFetch).toBe(true);
+    expect(result.subscriptionInfo).toMatchObject({
+      upload: 1024,
+      download: 2048,
+      total: 50000,
+    });
+    expect(result.savedSources[0].subscriptionUserInfo).toEqual({
+      upload: 1024,
+      download: 2048,
+      total: 50000,
+    });
+  });
+
+  it("preserves the failed snapshot without adding it to aggregate when content and supplemental fetches fail", async () => {
+    const fetchUrlUserInfo = vi.fn(async () => undefined);
+    const result = await refreshNodeSnapshot({
+      config: {
+        sources: [
+          {
+            id: "url",
+            type: "url",
+            content: "https://url.example.com/sub",
+            userinfoUrl: "https://url.example.com/userinfo",
+            subscriptionUserInfo: { upload: 111, download: 222, total: 333 },
+          },
+        ],
+      },
+      urls: [],
+      storedNodes: [],
+      fetchUrlNodes: vi.fn(async () => ({
+        ok: false,
+        nodes: [],
+        error: "network",
+      })),
+      fetchUrlUserInfo,
+    });
+
+    expect(fetchUrlUserInfo).not.toHaveBeenCalled();
+    expect(result.failedSourceCount).toBe(1);
+    expect(result.savedSources[0].subscriptionUserInfo).toEqual({
+      upload: 111,
+      download: 222,
+      total: 333,
+    });
+    expect(result.subscriptionInfo).toEqual({});
+  });
+
+  it("excludes failed source snapshots from aggregate traffic and expiry while preserving them", async () => {
+    const fetchUrlNodes = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        nodes: [{ ...node, name: "source a", server: "a.example.com" }],
+        headers: { "subscription-userinfo": "upload=2048; download=4096; total=100000; expire=1900000000" },
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        nodes: [],
+        error: "network",
+      });
+
+    const result = await refreshNodeSnapshot({
+      config: {
+        sources: [
+          {
+            id: "a",
+            type: "url",
+            content: "https://a.example.com/sub",
+          },
+          {
+            id: "b",
+            type: "url",
+            content: "https://b.example.com/sub",
+            subscriptionUserInfo: { upload: 1000, download: 2000, total: 50000, expire: 1800000000 },
+          },
+        ],
+      },
+      urls: [],
+      storedNodes: [],
+      fetchUrlNodes,
+    });
+
+    expect(result.failedSourceCount).toBe(1);
+    expect(result.subscriptionInfo).toMatchObject({
+      upload: 2048,
+      download: 4096,
+      total: 100000,
+      expire: 1900000000,
+    });
+    expect(result.subscriptionInfo).not.toMatchObject({ upload: 3048, total: 150000 });
+    expect(result.savedSources[1]).toMatchObject({
+      id: "b",
+      subscriptionUserInfo: { upload: 1000, download: 2000, total: 50000, expire: 1800000000 },
+    });
+  });
+
+  it.each([
+    { provider: false, headers: {} },
+    { provider: false, headers: { "subscription-userinfo": "invalid" } },
+    { provider: true, headers: undefined },
+    { provider: true, headers: {} },
+  ])("keeps cached usage out of totals without fresh usage ($provider, $headers)", async ({ provider, headers }) => {
+    const cached = { total: 50000, expire: 1800000000 };
+    const result = await refreshNodeSnapshot({
+      config: {
+        sources: [
+          { id: "a", type: "url", content: "https://a.example.com/sub" },
+          {
+            id: "b", type: "url", content: "https://b.example.com/sub",
+            userinfoUserAgent: "Usage UA", useProxyProviders: provider, subscriptionUserInfo: cached,
+          },
+        ],
+      },
+      urls: [],
+      storedNodes: [],
+      fetchUrlNodes: vi.fn()
+        .mockResolvedValueOnce({
+          ok: true, nodes: [node], headers: { "subscription-userinfo": "total=100000; expire=1900000000" },
+        })
+        .mockResolvedValueOnce({ ok: false, nodes: [], error: "offline" }),
+      fetchUrlUserInfo: vi.fn().mockResolvedValue(headers),
+    });
+    expect(result.savedSources[1].subscriptionUserInfo).toEqual(cached);
+    expect(result.subscriptionInfo).toMatchObject({ total: 100000, expire: 1900000000 });
+  });
+
+  it("aggregates multiple userinfoUrl sources once each", async () => {
+    const fetchUrlNodes = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        nodes: [{ ...node, name: "source a", server: "a.example.com" }],
+        headers: { "subscription-userinfo": "upload=1000; download=2000; total=50000; expire=1900000000" },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        nodes: [{ ...node, name: "source b", server: "b.example.com" }],
+        headers: { "subscription-userinfo": "upload=3000; download=4000; total=60000; expire=1800000000" },
+      });
+    const fetchUrlUserInfo = vi
+      .fn()
+      .mockResolvedValueOnce({
+        "subscription-userinfo": "upload=1000; download=2000; total=50000; expire=1900000000",
+      })
+      .mockResolvedValueOnce({
+        "subscription-userinfo": "upload=3000; download=4000; total=60000; expire=1800000000",
+      });
+
+    const result = await refreshNodeSnapshot({
+      config: {
+        sources: [
+          {
+            id: "a",
+            type: "url",
+            content: "https://a.example.com/sub",
+            userinfoUrl: "https://a.example.com/userinfo",
+          },
+          {
+            id: "b",
+            type: "url",
+            content: "https://b.example.com/sub",
+            userinfoUrl: "https://b.example.com/userinfo",
+          },
+        ],
+      },
+      urls: [],
+      storedNodes: [],
+      fetchUrlNodes,
+      fetchUrlUserInfo,
+    });
+
+    expect(fetchUrlUserInfo).toHaveBeenCalledTimes(2);
+    expect(result.subscriptionInfo).toMatchObject({
+      upload: 4000,
+      download: 6000,
+      total: 110000,
+      expire: 1800000000,
+    });
+    expect(result.savedSources).toEqual([
+      expect.objectContaining({
+        id: "a",
+        subscriptionUserInfo: { upload: 1000, download: 2000, total: 50000, expire: 1900000000 },
+      }),
+      expect.objectContaining({
+        id: "b",
+        subscriptionUserInfo: { upload: 3000, download: 4000, total: 60000, expire: 1800000000 },
+      }),
+    ]);
+  });
+
+  it("does not accumulate userinfo across repeated refreshes", async () => {
+    const fetchUrlNodes = vi.fn(async () => ({
+      ok: true,
+      nodes: [node],
+      headers: { "subscription-userinfo": "upload=1024; download=2048; total=50000" },
+    }));
+    const fetchUrlUserInfo = vi.fn(async () => ({
+      "subscription-userinfo": "upload=1024; download=2048; total=50000",
+    }));
+    const first = await refreshNodeSnapshot({
+      config: {
+        sources: [
+          {
+            id: "url",
+            type: "url",
+            content: "https://url.example.com/sub",
+            userinfoUrl: "https://url.example.com/userinfo",
+          },
+        ],
+      },
+      urls: [],
+      storedNodes: [],
+      fetchUrlNodes,
+      fetchUrlUserInfo,
+    });
+    const second = await refreshNodeSnapshot({
+      config: { sources: first.savedSources },
+      urls: [],
+      storedNodes: first.nodes,
+      fetchUrlNodes,
+      fetchUrlUserInfo,
+    });
+
+    expect(first.subscriptionInfo).toMatchObject({ upload: 1024, download: 2048, total: 50000 });
+    expect(second.subscriptionInfo).toMatchObject({ upload: 1024, download: 2048, total: 50000 });
   });
 
   it("ignores malformed deleted-node descriptors while preserving identical stable metadata", async () => {

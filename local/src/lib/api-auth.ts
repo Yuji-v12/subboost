@@ -1,5 +1,6 @@
 import { getCurrentAdmin, type CurrentAdmin } from "@local/lib/auth";
 import { apiError } from "@local/lib/http";
+import { isEffectiveAdmin } from "@local/lib/user-quota";
 
 type AdminResponseHandler = (admin: CurrentAdmin) => Response | Promise<Response>;
 
@@ -24,6 +25,6 @@ export async function withCurrentAdmin(handler: AdminResponseHandler): Promise<R
 export async function withCurrentSiteAdmin(handler: AdminResponseHandler): Promise<Response> {
   const admin = await getCurrentAdmin();
   if (!admin) return localAdminRequiredResponse();
-  if (!admin.isAdmin) return localAdminPrivilegeRequiredResponse();
+  if (!isEffectiveAdmin(admin)) return localAdminPrivilegeRequiredResponse();
   return handler(admin);
 }

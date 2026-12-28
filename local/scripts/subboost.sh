@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+umask 077
 
 DEFAULT_HOME="/opt/subboost"
 DEFAULT_STABLE_RELEASE_URL="https://github.com/SubBoost/subboost/releases/latest/download/release.json"
@@ -8,23 +9,22 @@ SUBBOOST_HOME="${SUBBOOST_HOME:-$DEFAULT_HOME}"
 ENV_FILE="$SUBBOOST_HOME/.env"
 COMPOSE_FILE="$SUBBOOST_HOME/docker-compose.yml"
 BACKUP_DIR="$SUBBOOST_HOME/backups"
-TMP_DIR="${TMPDIR:-/tmp}/subboost-manager.$$"
+TMP_DIR=""
 
-say() {
-  printf '%s\n' "$*"
-}
-
-die() {
-  printf 'ERROR: %s\n' "$*" >&2
-  exit 1
-}
-
-is_root() {
-  [ "$(id -u)" = "0" ]
-}
+say() { printf '%s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+is_root() { [ "$(id -u)" = "0" ]; }
+same_content() { [ "$(cat -- "$1" 2>/dev/null; printf x)" = "$(cat -- "$2" 2>/dev/null; printf x)" ]; }
 
 sudo_do() {
   if is_root; then "$@"; else sudo "$@"; fi
+}
+
+prepare_private_directory() {
+  local directory="$1"
+  sudo_do mkdir -p "$directory"
+  sudo_do chmod 700 "$directory"
+  if ! is_root; then sudo_do chown "$(id -u):$(id -g)" "$directory"; fi
 }
 
 install_secret_file() {
@@ -59,13 +59,25 @@ docker_cmd() {
   if [ "$DOCKER_RUNNER" = "sudo docker" ]; then sudo docker "$@"; else docker "$@"; fi
 }
 
-compose() {
-  [ -f "$COMPOSE_FILE" ] || die "Missing $COMPOSE_FILE"
-  [ -f "$ENV_FILE" ] || die "Missing $ENV_FILE"
-  (cd "$SUBBOOST_HOME" && docker_cmd compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@")
+compose() { compose_files "$ENV_FILE" "$COMPOSE_FILE" "$@"; }
+
+compose_files() {
+  local env_file="$1"
+  local compose_file="$2"
+  shift 2
+  [ -f "$compose_file" ] || die "Missing $compose_file"
+  [ -f "$env_file" ] || die "Missing $env_file"
+  (cd "$SUBBOOST_HOME" && docker_cmd compose --project-directory "$SUBBOOST_HOME" --env-file "$env_file" -f "$compose_file" "$@")
+}
+
+compose_files_with_image() {
+  local image="$1"
+  shift
+  SUBBOOST_IMAGE="$image" SUBBOOST_CANDIDATE_IMAGE="$image" compose_files "$@"
 }
 
 load_env() {
+  local TMP_DIR="$TMP_DIR" SUBBOOST_SCRIPT_SOURCE_ONLY="${SUBBOOST_SCRIPT_SOURCE_ONLY:-0}"
   [ -f "$ENV_FILE" ] || die "Missing $ENV_FILE"
   set -a
   # shellcheck disable=SC1090
@@ -73,6 +85,41 @@ load_env() {
   set +a
 }
 
+temp_directory_identity() { stat -c '%d:%i' -- "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null; }
+prepare_temp_directory() {
+  if [ -z "$TMP_DIR" ]; then
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/subboost-manager.XXXXXXXXXX")" || die "Cannot create private temporary directory."
+    # Freeze the path and identity used by cleanup, even if variables change later.
+    local identity quoted_dir quoted_identity; identity="$(temp_directory_identity "$TMP_DIR")" || die "Cannot identify temporary directory: $TMP_DIR"
+    if [ "${SUBBOOST_SCRIPT_SOURCE_ONLY:-0}" != "1" ]; then printf -v quoted_dir '%q' "$TMP_DIR"; printf -v quoted_identity '%q' "$identity"; trap "[ -d $quoted_dir ] && [ ! -L $quoted_dir ] && [ \"\$(temp_directory_identity $quoted_dir)\" = $quoted_identity ] && rm -rf -- $quoted_dir" EXIT; fi
+  fi
+}
+validate_compose_binding() {
+  # The app's published ports must all use the requested host and include the selected port.
+  local bind="${1#[}" port="$2"; bind="${bind%]}"
+  if command -v python3 >/dev/null 2>&1; then python3 -c 'import json,sys; a=json.load(sys.stdin)["services"]["app"]; p=a.get("ports",[]); sys.exit(not (a.get("network_mode")!="host" and isinstance(p,list) and all(isinstance(x,dict) and x.get("host_ip","")==sys.argv[1] for x in p) and any(str(x.get("target"))=="3000" and str(x.get("published"))==sys.argv[2] and x.get("protocol","tcp")=="tcp" for x in p)))' "$bind" "$port" 2>/dev/null
+  elif command -v node >/dev/null 2>&1; then node -e 'const a=JSON.parse(require("fs").readFileSync(0,"utf8")).services.app,p=a.ports; process.exit(Array.isArray(p)&&a.network_mode!=="host"&&p.every(x=>x&&(x.host_ip===undefined?"":x.host_ip)===process.argv[1])&&p.some(x=>String(x.target)==="3000"&&String(x.published)===process.argv[2]&&(x.protocol===undefined?"tcp":x.protocol)==="tcp")?0:1)' "$bind" "$port" 2>/dev/null
+  elif command -v jq >/dev/null 2>&1; then jq -e --arg bind "$bind" --arg port "$port" '(.services.app // {}) as $a | ($a.ports | type=="array") and ($a.network_mode != "host") and all($a.ports[]; (if has("host_ip") then .host_ip else "" end)==$bind) and any($a.ports[]; (.target|tostring)=="3000" and (.published|tostring)==$port and (if has("protocol") then .protocol else "tcp" end)=="tcp")' >/dev/null 2>&1
+  elif [ -z "$bind" ]; then scan_unbound_compose "$port" || { printf '%s\n' 'Install Python 3, Node.js, or jq to inspect this Compose configuration.' >&2; return 1; }
+  else printf '%s\n' 'Install Python 3, Node.js, or jq to verify the Compose binding.' >&2; return 1; fi
+}
+scan_unbound_compose() {
+  # Parser-free compatibility is limited to a canonical, single-port, unbound app.
+  awk -v port="$1" '
+    NR==1 && $0!="{" {bad=1} {last=$0} /"host_ip"[[:space:]]*:/ {bad=1}
+    /^  "services": \{$/ {s=1;next} s && /^  \},?$/ {s=0} s && /^    "app": \{$/ {a=1;apps++;next} a && /^    \},?$/ {a=0}
+    a && /^      "network_mode":/ {bad=1} a && /^      "ports": \[$/ {p=1;lists++;next} p && /^      \],?$/ {p=0} p && /^        \{$/ {items++}
+    p && /^          "(target|published|protocol)":/ {v=$0; sub(/^.*:[[:space:]]*"?/,"",v); sub(/"?,?[[:space:]]*$/,"",v); if ($0 ~ /"target":/) {targets++;if(v!="3000")bad=1} else if ($0 ~ /"published":/) {published++;if(v!=port)bad=1} else if(v!="tcp")bad=1}
+    END {if(last!="}" || apps!=1 || lists!=1 || items!=1 || targets!=1 || published!=1 || bad)exit 1}'
+}
+inspect_compose_binding() {
+  # Refuse complex old mappings rather than discarding a previous address or port.
+  local port="$1"
+  if command -v python3 >/dev/null 2>&1; then python3 -c 'import json,sys; a=json.load(sys.stdin)["services"]["app"]; p=a.get("ports",[]); h={x.get("host_ip","") for x in p}; q=[x for x in p if str(x.get("target"))=="3000" and x.get("protocol","tcp")=="tcp"]; ok=a.get("network_mode")!="host" and len(p)==1 and len(h)==1 and len(q)==1 and str(q[0].get("published","")).isdigit(); sys.exit(1) if not ok else print(str(next(iter(h)))+"|"+str(q[0]["published"]))' 2>/dev/null
+  elif command -v node >/dev/null 2>&1; then node -e 'const a=JSON.parse(require("fs").readFileSync(0,"utf8")).services.app,p=a.ports,h=[...new Set(p.map(x=>x.host_ip===undefined?"":x.host_ip))],q=p.filter(x=>String(x.target)==="3000"&&(x.protocol===undefined?"tcp":x.protocol)==="tcp"); if(a.network_mode==="host"||p.length!==1||h.length!==1||q.length!==1||!/^\d+$/.test(String(q[0].published)))process.exit(1); process.stdout.write(h[0]+"|"+q[0].published)' 2>/dev/null
+  elif command -v jq >/dev/null 2>&1; then jq -er '(.services.app // {}) as $a | [$a.ports[] | if has("host_ip") then .host_ip else "" end] | unique as $h | [$a.ports[] | select((.target|tostring)=="3000" and (if has("protocol") then .protocol else "tcp" end)=="tcp")] as $q | if $a.network_mode!="host" and ($a.ports|length)==1 and ($h|length)==1 and ($q|length)==1 and ($q[0].published|tostring|test("^[0-9]+$")) then ($h[0]+"|"+($q[0].published|tostring)) else error("unsupported binding") end' 2>/dev/null
+  else scan_unbound_compose "$port" && printf '|%s' "$port" || { printf '%s\n' 'Install Python 3, Node.js, or jq to inspect the existing Compose binding, including bindings on other services.' >&2; return 1; }; fi
+}
 download_to_temp() {
   local url="$1"
   local output="$2"
@@ -119,15 +166,13 @@ resolve_url() {
   esac
 }
 
-read_env_file() {
-  if is_root; then cat "$ENV_FILE"; else sudo cat "$ENV_FILE"; fi
-}
+read_env_file() { sudo_do cat "$ENV_FILE"; }
 
 write_env_value() {
+  prepare_temp_directory
   local key="$1"
   local value="$2"
   local tmp="$TMP_DIR/env"
-  mkdir -p "$TMP_DIR"
   read_env_file | awk -F= -v key="$key" '$1 != key { print }' > "$tmp"
   printf '%s=%s\n' "$key" "$value" >> "$tmp"
   install_secret_file "$tmp" "$ENV_FILE"
@@ -147,21 +192,90 @@ is_official_fixed_release_url() {
   esac
 }
 
-migrate_update_release_url() {
-  local release_url="$1"
-  is_official_fixed_release_url "$release_url" || return 1
-  say "Detected old fixed release update source; switching updates to stable latest."
-  write_runtime_env_value SUBBOOST_RELEASE_URL "$DEFAULT_STABLE_RELEASE_URL"
+random_hex() {
+  local bytes="$1"
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex "$bytes"
+  else
+    dd if=/dev/urandom bs="$bytes" count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'
+  fi
+}
+
+set_file_env_value() {
+  local file="$1"
+  local key="$2"
+  local value="$3"
+  local tmp="$TMP_DIR/env.$key"
+  awk -F= -v key="$key" '$1 != key { print }' "$file" > "$tmp"
+  printf '%s=%s\n' "$key" "$value" >> "$tmp"
+  mv "$tmp" "$file"
+}
+
+atomic_install_file() {
+  local source="$1"
+  local destination="$2"
+  local mode="$3"
+  stage_install_file "$source" "$destination" "$mode"
+  activate_staged_file "$destination"
+}
+
+stage_install_file() {
+  local source="$1"
+  local destination="$2"
+  local mode="$3"
+  local staged="${destination}.candidate.$$"
+  sudo_do install -m "$mode" "$source" "$staged" || return 1
+  if [ "$mode" = "600" ] && ! is_root; then
+    sudo_do chown "$(id -u):$(id -g)" "$staged" || return 1
+  fi
+}
+
+activate_staged_file() {
+  local destination="$1"
+  sudo_do mv -f "${destination}.candidate.$$" "$destination"
 }
 
 install_file_from_url() {
+  prepare_temp_directory
   local url="$1"
   local destination="$2"
   local mode="$3"
   local tmp="$TMP_DIR/download"
-  mkdir -p "$TMP_DIR"
   download_to_temp "$url" "$tmp"
   sudo_do install -m "$mode" "$tmp" "$destination"
+}
+
+create_verified_dump() {
+  local output="$1"
+  local partial="${output}.partial"
+  local -a dump_status verify_status
+  prepare_private_directory "$(dirname "$output")"
+  sudo_do install -m 600 /dev/null "$partial"
+  set +e
+  compose exec -T db pg_dump -Fc -U "${POSTGRES_USER:-subboost}" -d "${POSTGRES_DB:-subboost}" | sudo_do tee "$partial" >/dev/null
+  dump_status=("${PIPESTATUS[@]}")
+  set -e
+  if (( dump_status[0] != 0 || dump_status[1] != 0 )) || [ ! -s "$partial" ]; then
+    sudo_do rm -f -- "$partial"
+    say "Backup failed: pg_dump=${dump_status[0]} write=${dump_status[1]}"
+    return 1
+  fi
+  set +e
+  sudo_do cat "$partial" | (
+    compose exec -T db pg_restore --list >/dev/null
+    restore_status=$?
+    # pg_restore --list may finish before consuming the complete archive.
+    cat >/dev/null || exit 1
+    exit "$restore_status"
+  )
+  verify_status=("${PIPESTATUS[@]}")
+  set -e
+  if (( verify_status[0] != 0 || verify_status[1] != 0 )); then
+    sudo_do rm -f -- "$partial"
+    say "Backup verification failed: read=${verify_status[0]} verify=${verify_status[1]}"
+    return 1
+  fi
+  sudo_do mv "$partial" "$output"
 }
 
 port_number() {
@@ -171,6 +285,7 @@ port_number() {
   esac
   value="${value#[}"
   value="${value%]}"
+  case "$value" in ''|*[!0-9]*) ;; *) value="${value#"${value%%[!0]*}"}"; [ -n "$value" ] || value=0 ;; esac
   printf '%s\n' "$value"
 }
 
@@ -302,38 +417,171 @@ status_cmd() {
 
 update_cmd() {
   load_env
+  prepare_temp_directory
   local release_url="${SUBBOOST_RELEASE_URL:-}"
   local release_file="$TMP_DIR/release.json"
-  local image compose_url manager_url
-  mkdir -p "$TMP_DIR"
-  if migrate_update_release_url "$release_url"; then
+  local candidate_env="$TMP_DIR/candidate.env"
+  local candidate_compose="$TMP_DIR/candidate-compose.yml"
+  local candidate_manager="$TMP_DIR/candidate-manager"
+  local old_env="$TMP_DIR/old.env"
+  local old_compose="$TMP_DIR/old-compose.yml"
+  local old_manager="$TMP_DIR/old-manager"
+  local rollback_dump="$BACKUP_DIR/update-rollback-$(date -u +%Y%m%dT%H%M%SZ).dump"
+  local image="${SUBBOOST_IMAGE:-}" compose_url="" manager_url="" services="" old_binding old_host old_port requested_port requested_host
+  local app_id old_image_id rollback_tag old_image_ref update_error restore_error db_ready
+  local manager_present=0 old_manager_present=0
+  local -a restore_status
+  if is_official_fixed_release_url "$release_url"; then
+    say "Detected old fixed release update source; switching updates to stable latest."
     release_url="$DEFAULT_STABLE_RELEASE_URL"
   fi
   if [ -n "$release_url" ] && download_to_temp "$release_url" "$release_file" 2>/dev/null; then
     image="$(json_get image "$release_file" || true)"
     compose_url="$(resolve_url "$release_url" "$(json_get composeUrl "$release_file" || true)")"
     manager_url="$(resolve_url "$release_url" "$(json_get managerUrl "$release_file" || true)")"
-    if [ -n "$image" ]; then write_runtime_env_value SUBBOOST_IMAGE "$image"; fi
-    if [ -n "$compose_url" ]; then
-      install_file_from_url "$compose_url" "$COMPOSE_FILE" 644
-      write_runtime_env_value SUBBOOST_COMPOSE_URL "$compose_url"
-    fi
-    if [ -n "$manager_url" ]; then
-      install_file_from_url "$manager_url" "${SUBBOOST_BIN:-/usr/local/bin/subboost}" 755
-      write_runtime_env_value SUBBOOST_MANAGER_URL "$manager_url"
-    fi
+    [ -n "$image" ] && [ -n "$compose_url" ] && [ -n "$manager_url" ] || die "Release manifest is missing image, composeUrl, or managerUrl."
+    download_to_temp "$compose_url" "$candidate_compose"
+    download_to_temp "$manager_url" "$candidate_manager"
+    [ -s "$candidate_manager" ] && bash -n "$candidate_manager" || die "Candidate manager is invalid."
+    # Cross-version contract: a differing release manager runs this update itself as `SUBBOOST_MANAGER_HANDOFF=1 <manager> update`.
+    if [ "${SUBBOOST_MANAGER_HANDOFF:-0}" = "1" ]; then same_content "$candidate_manager" "$0" || die "The release manager does not match the downloaded manager; update aborted."
+    elif [ "${SUBBOOST_SCRIPT_SOURCE_ONLY:-0}" != "1" ] && ! same_content "$candidate_manager" "$0"; then
+      say "Handing this update to the release manager..."; SUBBOOST_MANAGER_HANDOFF=1 bash "$candidate_manager" update; return; fi
   else
+    [ "${SUBBOOST_MANAGER_HANDOFF:-0}" != "1" ] || die "Release manifest unavailable; manager handoff aborted."
     say "Release manifest unavailable; updating current image and compose only."
+    cp "$COMPOSE_FILE" "$candidate_compose"
+    if [ -f "${SUBBOOST_BIN:-/usr/local/bin/subboost}" ]; then
+      sudo_do cp "${SUBBOOST_BIN:-/usr/local/bin/subboost}" "$candidate_manager"
+      manager_present=1
+    fi
   fi
-  compose pull
-  compose up -d --remove-orphans
-  compose up -d --no-deps --force-recreate app
-  if ! wait_for_health; then
-    local health_status
-    health_status="$(health_status_code)"
-    status_cmd
-    die "$(doctor_health_failure_message "$health_status")"
+  [ -n "$manager_url" ] && manager_present=1
+  [ -n "$image" ] || die "SUBBOOST_IMAGE is missing."
+  read_env_file > "$candidate_env"
+  cp "$candidate_env" "$old_env"
+  cp "$COMPOSE_FILE" "$old_compose"
+  if [ -f "${SUBBOOST_BIN:-/usr/local/bin/subboost}" ]; then
+    sudo_do cp "${SUBBOOST_BIN:-/usr/local/bin/subboost}" "$old_manager"
+    old_manager_present=1
   fi
+  set_file_env_value "$candidate_env" SUBBOOST_IMAGE "$image"
+  set_file_env_value "$candidate_env" SUBBOOST_CANDIDATE_IMAGE "$image"
+  set_file_env_value "$candidate_env" SUBBOOST_RELEASE_URL "$release_url"
+  [ -n "$compose_url" ] && set_file_env_value "$candidate_env" SUBBOOST_COMPOSE_URL "$compose_url"
+  [ -n "$manager_url" ] && set_file_env_value "$candidate_env" SUBBOOST_MANAGER_URL "$manager_url"
+  if ! grep -q '^LOCAL_SETUP_TOKEN=.' "$candidate_env"; then
+    set_file_env_value "$candidate_env" LOCAL_SETUP_TOKEN "$(random_hex 32)"
+  fi
+  compose_files_with_image "$image" "$candidate_env" "$candidate_compose" config >/dev/null
+  requested_port="$(port_number "${SUBBOOST_PORT:-3000}")"
+  old_binding="$(compose_files "$old_env" "$old_compose" config --format json | inspect_compose_binding "$requested_port")" || die "Cannot safely inspect the existing Compose binding; check the app's published ports."
+  IFS='|' read -r old_host old_port <<< "$old_binding"
+  [ "$old_port" -eq "$requested_port" ] 2>/dev/null || die "Existing Compose publishes a different application port; reconcile it before updating."
+  requested_host="${SUBBOOST_BIND_ADDRESS:-$old_host}"; requested_host="${requested_host#[}"; requested_host="${requested_host%]}"
+  if [ -n "${SUBBOOST_BIND_ADDRESS:-}" ] && [ -n "$old_host" ] && [ "$old_host" != "$requested_host" ]; then die "Existing Compose uses a different bind address; reconcile it before updating."; fi
+  compose_files_with_image "$image" "$candidate_env" "$candidate_compose" config --format json | validate_compose_binding "$requested_host" "$old_port" || die "Candidate Compose does not preserve the existing application binding; use a compatible Compose file."
+  services="$(compose_files_with_image "$image" "$candidate_env" "$candidate_compose" config --services)"
+  for service in app db cron; do
+    printf '%s\n' "$services" | grep -Fxq "$service" || die "Candidate Compose is missing service: $service"
+  done
+  say "Pulling candidate image before the maintenance window..."
+  compose_files_with_image "$image" "$candidate_env" "$candidate_compose" pull
+
+  app_id="$(service_container_id app)"
+  [ -n "$app_id" ] || die "Cannot identify the current app container for rollback."
+  old_image_id="$(docker_cmd inspect -f '{{.Image}}' "$app_id" 2>/dev/null || true)"
+  [ -n "$old_image_id" ] || die "Cannot identify the current app image for rollback."
+  old_image_ref="${SUBBOOST_IMAGE:-}"
+  rollback_tag="subboost-rollback:update-$$"
+  if ! stage_install_file "$candidate_env" "$ENV_FILE" 600 \
+    || ! stage_install_file "$candidate_compose" "$COMPOSE_FILE" 644 \
+    || { [ "$manager_present" = "1" ] && ! stage_install_file "$candidate_manager" "${SUBBOOST_BIN:-/usr/local/bin/subboost}" 755; }; then
+    sudo_do rm -f "${ENV_FILE}.candidate.$$" "${COMPOSE_FILE}.candidate.$$" "${SUBBOOST_BIN:-/usr/local/bin/subboost}.candidate.$$"
+    die "Candidate metadata could not be staged safely."
+  fi
+  if ! docker_cmd tag "$old_image_id" "$rollback_tag"; then
+    sudo_do rm -f "${ENV_FILE}.candidate.$$" "${COMPOSE_FILE}.candidate.$$" "${SUBBOOST_BIN:-/usr/local/bin/subboost}.candidate.$$"
+    die "Could not create the rollback image tag."
+  fi
+
+  say "Pausing app and cron for a stable database snapshot..."
+  if ! compose stop cron app; then
+    sudo_do rm -f "${ENV_FILE}.candidate.$$" "${COMPOSE_FILE}.candidate.$$" "${SUBBOOST_BIN:-/usr/local/bin/subboost}.candidate.$$"
+    docker_cmd image rm "$rollback_tag" >/dev/null 2>&1 || true
+    die "Update aborted because app and cron could not be paused safely."
+  fi
+  if ! create_verified_dump "$rollback_dump"; then
+    compose up -d app cron || true
+    wait_for_health || true
+    sudo_do rm -f "${ENV_FILE}.candidate.$$" "${COMPOSE_FILE}.candidate.$$" "${SUBBOOST_BIN:-/usr/local/bin/subboost}.candidate.$$"
+    docker_cmd image rm "$rollback_tag" >/dev/null 2>&1 || true
+    die "Update aborted because a verified rollback dump could not be created."
+  fi
+
+  update_error=""
+  compose_files_with_image "$image" "$candidate_env" "$candidate_compose" up -d db || update_error="candidate database startup failed"
+  if [ -z "$update_error" ]; then
+    compose_files_with_image "$image" "$candidate_env" "$candidate_compose" up -d --no-deps app || update_error="candidate app startup or migration failed"
+  fi
+  if [ -z "$update_error" ] && ! wait_for_health; then
+    update_error="candidate health check failed"
+  fi
+  if [ -z "$update_error" ]; then
+    activate_staged_file "$ENV_FILE" || update_error="candidate environment activation failed"
+  fi
+  if [ -z "$update_error" ]; then
+    activate_staged_file "$COMPOSE_FILE" || update_error="candidate Compose activation failed"
+  fi
+  if [ -z "$update_error" ] && [ "$manager_present" = "1" ]; then
+    activate_staged_file "${SUBBOOST_BIN:-/usr/local/bin/subboost}" || update_error="candidate manager activation failed"
+  fi
+  if [ -z "$update_error" ]; then
+    compose_files_with_image "$image" "$candidate_env" "$candidate_compose" up -d --no-deps cron || update_error="candidate cron startup failed"
+  fi
+
+  if [ -n "$update_error" ]; then
+    say "Candidate update failed: $update_error"
+    compose_files_with_image "$image" "$candidate_env" "$candidate_compose" stop cron app >/dev/null 2>&1 || true
+    docker_cmd tag "$rollback_tag" "$old_image_ref" || true
+    sudo_do rm -f "${ENV_FILE}.candidate.$$" "${COMPOSE_FILE}.candidate.$$" "${SUBBOOST_BIN:-/usr/local/bin/subboost}.candidate.$$"
+    restore_error=""
+    atomic_install_file "$old_env" "$ENV_FILE" 600 || restore_error="old environment metadata restore failed"
+    atomic_install_file "$old_compose" "$COMPOSE_FILE" 644 || restore_error="old Compose metadata restore failed"
+    if [ "$old_manager_present" = "1" ]; then
+      atomic_install_file "$old_manager" "${SUBBOOST_BIN:-/usr/local/bin/subboost}" 755 || restore_error="old manager metadata restore failed"
+    fi
+    db_ready=1
+    compose_files "$old_env" "$old_compose" up -d db || { restore_error="old database container did not start"; db_ready=0; }
+    if [ "$db_ready" = "1" ]; then
+      set +e
+      sudo_do cat "$rollback_dump" | compose_files "$old_env" "$old_compose" exec -T db pg_restore --clean --if-exists --exit-on-error --no-owner --no-privileges -U "${POSTGRES_USER:-subboost}" -d "${POSTGRES_DB:-subboost}"
+      restore_status=("${PIPESTATUS[@]}")
+      set -e
+      if (( restore_status[0] != 0 || restore_status[1] != 0 )); then restore_error="database restore failed"; fi
+    fi
+    if [ -n "$restore_error" ]; then
+      compose_files "$old_env" "$old_compose" stop cron app >/dev/null 2>&1 || true
+      say "Automatic rollback stopped: $restore_error"
+      say "Rollback dump preserved at: $rollback_dump"
+      say "Keep app and cron stopped. Restore manually with pg_restore before restarting them."
+      return 1
+    fi
+    compose_files "$old_env" "$old_compose" up -d app
+    if ! wait_for_health; then
+      compose_files "$old_env" "$old_compose" stop cron app >/dev/null 2>&1 || true
+      say "Database and old image were restored, but the old app did not become healthy."
+      say "Rollback dump preserved at: $rollback_dump"
+      return 1
+    fi
+    compose_files "$old_env" "$old_compose" up -d --no-deps cron
+    docker_cmd image rm "$rollback_tag" >/dev/null 2>&1 || true
+    say "Previous version restored successfully."
+    return 1
+  fi
+
+  docker_cmd image rm "$rollback_tag" >/dev/null 2>&1 || true
+  load_env
   status_cmd
 }
 
@@ -343,35 +591,27 @@ logs_cmd() {
 
 backup_cmd() {
   load_env
-  sudo_do mkdir -p "$BACKUP_DIR"
-  local stamp db_tmp db_out env_out
+  prepare_private_directory "$BACKUP_DIR"
+  local stamp db_out env_out
   local -a sql_backups env_backups
-  local -a backup_status
   local i backup_retention_count
   backup_retention_count="${SUBBOOST_BACKUP_RETENTION_COUNT:-$DEFAULT_BACKUP_RETENTION_COUNT}"
   if ! [[ "$backup_retention_count" =~ ^[0-9]+$ ]] || (( backup_retention_count < 1 )); then
     die "SUBBOOST_BACKUP_RETENTION_COUNT must be a positive integer"
   fi
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  db_tmp="$BACKUP_DIR/subboost-$stamp.sql.gz.partial"
-  db_out="$BACKUP_DIR/subboost-$stamp.sql.gz"
+  db_out="$BACKUP_DIR/subboost-$stamp.dump"
   env_out="$BACKUP_DIR/subboost-$stamp.env"
-  set +e
-  compose exec -T db pg_dump -U "${POSTGRES_USER:-subboost}" -d "${POSTGRES_DB:-subboost}" | gzip -c | sudo_do tee "$db_tmp" >/dev/null
-  backup_status=("${PIPESTATUS[@]}")
-  set -e
-  if (( backup_status[0] != 0 || backup_status[1] != 0 || backup_status[2] != 0 )); then
-    sudo_do rm -f -- "$db_tmp"
-    say "Backup failed: pg_dump=${backup_status[0]} gzip=${backup_status[1]} write=${backup_status[2]}"
-    return 1
-  fi
-  sudo_do mv "$db_tmp" "$db_out"
+  create_verified_dump "$db_out"
   sudo_do install -m 600 "$ENV_FILE" "$env_out"
 
   shopt -s nullglob
-  sql_backups=("$BACKUP_DIR"/subboost-*.sql.gz)
+  sql_backups=("$BACKUP_DIR"/subboost-*.dump)
   env_backups=("$BACKUP_DIR"/subboost-*.env)
   shopt -u nullglob
+
+  if ((${#sql_backups[@]} > 0)); then sudo_do chmod 600 "${sql_backups[@]}"; fi
+  if ((${#env_backups[@]} > 0)); then sudo_do chmod 600 "${env_backups[@]}"; fi
 
   for ((i = 0; i < ${#sql_backups[@]} - backup_retention_count; i++)); do
     sudo_do rm -f -- "${sql_backups[$i]}"
@@ -453,7 +693,7 @@ main() {
 }
 
 if [ "${SUBBOOST_SCRIPT_SOURCE_ONLY:-0}" != "1" ]; then
-  trap 'rm -rf "$TMP_DIR"' EXIT
+  trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
   DOCKER_RUNNER=""
   main "$@"
 fi

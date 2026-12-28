@@ -153,6 +153,7 @@ export async function updateManagedUser(id: string, body: unknown): Promise<Mana
     maxImportSourcesPerType?: number;
     expiresAt?: Date | null;
     passwordHash?: string;
+    allowUnsafeSubscriptionSources?: boolean;
   } = {};
 
   if ("isAdmin" in body) {
@@ -195,6 +196,10 @@ export async function updateManagedUser(id: string, body: unknown): Promise<Mana
   }
   if (nextIsAdmin) {
     data.expiresAt = null;
+  }
+  const nextExpiresAt = "expiresAt" in data ? data.expiresAt : current.expiresAt;
+  if (!nextIsAdmin || (nextExpiresAt && nextExpiresAt.getTime() <= Date.now())) {
+    data.allowUnsafeSubscriptionSources = false;
   }
 
   const updated = await prisma.localAdmin.update({

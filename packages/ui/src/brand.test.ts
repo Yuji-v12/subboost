@@ -14,10 +14,10 @@ import {
 
 describe("SubBoost brand constants", () => {
   it("exposes public product metadata", () => {
-    expect(SUBBOOST_SITE_NAME).toBe("SubBoost");
-    expect(SUBBOOST_PRODUCT_TITLE).toContain("SubBoost");
-    expect(SUBBOOST_PRODUCT_DESCRIPTION).toContain("Clash");
-    expect(SUBBOOST_FOOTER_DESCRIPTION).toContain("配置");
+    expect(SUBBOOST_SITE_NAME).toBe("超级机场");
+    expect(SUBBOOST_PRODUCT_TITLE).toContain("超级机场");
+    expect(SUBBOOST_PRODUCT_DESCRIPTION).toContain("超级机场");
+    expect(SUBBOOST_FOOTER_DESCRIPTION).toContain("超级机场");
     expect(SUBBOOST_THEME_COLOR).toMatch(/^#[0-9a-f]{6}$/i);
     expect(SUBBOOST_ICON_PATH).toBe("/icon.png");
     expect(SUBBOOST_FAVICON_PATH).toBe("/favicon.ico");

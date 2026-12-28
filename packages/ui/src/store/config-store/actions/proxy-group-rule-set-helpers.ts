@@ -1,14 +1,20 @@
 import { PROXY_GROUP_MODULES } from "@subboost/core/generator/proxy-groups";
-import { normalizePersistedRuleOrder } from "@subboost/core/generator/rules";
+import { buildModuleNameMap, normalizePersistedRuleOrder } from "@subboost/core/generator/rules";
 import { resolveProxyGroupModuleName } from "@subboost/core/proxy-group-name";
-import { isValidRuleSetPathOrUrl, normalizeRuleSetPathInput } from "@subboost/core/rules/rule-model";
+import { normalizeProxyGroupRuleTarget, normalizeProxyGroupTargetRef } from "@subboost/core/proxy-group-targets";
+import { isValidRuleSetFormatBehavior, isValidRuleSetPathOrUrl, normalizeRuleSetPathInput } from "@subboost/core/rules/rule-model";
 import type {
   BuiltinRuleEdits,
   CustomProxyGroup,
   CustomRuleSet,
+  ProxyGroupRuleTarget,
+  ProxyGroupTargetRef,
   RuleSetBehavior,
 } from "@subboost/core/types/config";
-import type { RuleSetDraft } from "../definitions";
+import type { ConfigState, RuleSetDraft } from "../definitions";
+import { getGeneratedPolicyTargetContext } from "../generated-policy-targets";
+
+type RuleTargetState = Pick<ConfigState, "customProxyGroups" | "proxyGroupNameOverrides"> & Partial<Pick<ConfigState, "generatedYaml">>;
 
 export function normalizeRuleSetDraft(rule: RuleSetDraft): RuleSetDraft | null {
   if (!rule || typeof rule.id !== "string" || typeof rule.path !== "string") return null;
@@ -17,13 +23,16 @@ export function normalizeRuleSetDraft(rule: RuleSetDraft): RuleSetDraft | null {
   if (!id || !path || !isValidRuleSetPathOrUrl(path)) return null;
   const behavior: RuleSetBehavior = rule.behavior === "ipcidr" || path.toLowerCase().startsWith("geoip/")
     ? "ipcidr"
-    : "domain";
+    : rule.behavior;
+  if (!isValidRuleSetFormatBehavior(rule.format, behavior)) return null;
+  const noResolve = rule.noResolve ?? (behavior === "ipcidr" ? true : undefined);
   return {
     id,
     name: typeof rule.name === "string" && rule.name.trim() ? rule.name.trim() : id,
     behavior,
+    ...(rule.format !== undefined ? { format: rule.format } : {}),
     path,
-    ...(rule.noResolve || behavior === "ipcidr" ? { noResolve: true } : {}),
+    ...(noResolve !== undefined ? { noResolve } : {}),
   };
 }
 
@@ -37,6 +46,7 @@ export function normalizeRuleOrderForState(state: {
   experimentalCnUseCnRuleSet: boolean;
   cnIpNoResolve: boolean;
   ruleOrder: string[];
+  generatedYaml?: string;
 }): string[] {
   return normalizePersistedRuleOrder({
     enabledModules: state.enabledProxyGroups,
@@ -48,6 +58,7 @@ export function normalizeRuleOrderForState(state: {
     experimentalCnUseCnRuleSet: state.experimentalCnUseCnRuleSet,
     cnIpNoResolve: state.cnIpNoResolve,
     ruleOrder: state.ruleOrder,
+    ...getGeneratedPolicyTargetContext(state.generatedYaml),
   });
 }
 
@@ -67,22 +78,11 @@ export function resolveMoveTargetName(
   return group?.name?.trim() || null;
 }
 
-export function resolveRuleSetContainerTargetName(
-  id: string,
-  customProxyGroups: CustomProxyGroup[],
-  proxyGroupNameOverrides?: Record<string, string>
-): string | null {
-  return (
-    resolveModuleTargetName(id, proxyGroupNameOverrides) ||
-    customProxyGroups.find((group) => group.id === id)?.name?.trim() ||
-    null
-  );
-}
-
 export function compactBuiltinRuleEdits(edits: BuiltinRuleEdits): BuiltinRuleEdits {
   const next: BuiltinRuleEdits = {};
   for (const [key, edit] of Object.entries(edits || {})) {
-    const target = typeof edit?.target === "string" ? edit.target.trim() : "";
+    const target = normalizeProxyGroupTargetRef(edit?.target) ??
+      (typeof edit?.target === "string" ? edit.target.trim() : "");
     const enabled = edit?.enabled === false ? false : undefined;
     if (!target && enabled !== false) continue;
     next[key] = {
@@ -96,12 +96,13 @@ export function compactBuiltinRuleEdits(edits: BuiltinRuleEdits): BuiltinRuleEdi
 export function updateBuiltinRuleEdit(
   edits: BuiltinRuleEdits,
   key: string,
-  patch: { target?: string | null; enabled?: false | true | null }
+  patch: { target?: ProxyGroupRuleTarget | null; enabled?: false | true | null }
 ): BuiltinRuleEdits {
   const prev = edits?.[key] || {};
   const next = { ...prev };
   if ("target" in patch) {
-    const target = typeof patch.target === "string" ? patch.target.trim() : "";
+    const target = normalizeProxyGroupTargetRef(patch.target) ??
+      (typeof patch.target === "string" ? patch.target.trim() : "");
     if (target) next.target = target;
     else delete next.target;
   }
@@ -129,12 +130,14 @@ export function retargetBuiltinRuleEdits(edits: BuiltinRuleEdits, from: string, 
 
 export function findBuiltinRuleEditKeyByTarget(
   edits: BuiltinRuleEdits,
-  target: string,
-  ruleId: string
+  target: ProxyGroupTargetRef,
+  legacyTargetName: string,
+  ruleId: string,
+  state: RuleTargetState = { customProxyGroups: [], proxyGroupNameOverrides: {} }
 ): string | null {
-  if (!target || !ruleId) return null;
+  if (!target.id || !legacyTargetName || !ruleId) return null;
   for (const [key, edit] of Object.entries(edits || {})) {
-    if (edit?.target !== target) continue;
+    if (!ruleTargetMatchesContainer(edit?.target, target, legacyTargetName, state)) continue;
     const parts = key.split(":");
     if (parts.length !== 3 || parts[0] !== "module") continue;
     if (parts[2] === ruleId) return key;
@@ -145,7 +148,7 @@ export function findBuiltinRuleEditKeyByTarget(
 export function appendUniqueCustomRuleSets(
   existing: CustomRuleSet[],
   drafts: RuleSetDraft[],
-  target: string
+  target: ProxyGroupRuleTarget
 ): CustomRuleSet[] {
   const seen = new Set(existing.map((item) => item.id));
   const next = [...existing];
@@ -156,4 +159,28 @@ export function appendUniqueCustomRuleSets(
     next.push({ ...ruleSet, target });
   }
   return next;
+}
+
+export function ruleTargetMatchesContainer(
+  target: ProxyGroupRuleTarget | undefined,
+  container: ProxyGroupTargetRef,
+  legacyTargetName: string,
+  state: RuleTargetState = { customProxyGroups: [], proxyGroupNameOverrides: {} }
+): boolean {
+  const normalized = normalizeProxyGroupRuleTarget(target, {
+    moduleNames: buildModuleNameMap(state.proxyGroupNameOverrides),
+    customProxyGroups: state.customProxyGroups,
+    literalTargetNames: [legacyTargetName, ...(getGeneratedPolicyTargetContext(state.generatedYaml)?.availablePolicyTargets || [])],
+  });
+  if (typeof normalized === "string") return normalized === legacyTargetName.trim();
+  return normalized?.kind === container.kind && normalized.id === container.id;
+}
+
+export function ruleTargetsEqual(left: ProxyGroupRuleTarget, right: ProxyGroupRuleTarget): boolean {
+  if (typeof left === "string" || typeof right === "string") {
+    return typeof left === "string" && typeof right === "string" && left.trim() === right.trim();
+  }
+  const leftRef = normalizeProxyGroupTargetRef(left);
+  const rightRef = normalizeProxyGroupTargetRef(right);
+  return Boolean(leftRef && rightRef && leftRef.kind === rightRef.kind && leftRef.id === rightRef.id);
 }

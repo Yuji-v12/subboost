@@ -3,6 +3,7 @@
 import { Button } from "@subboost/ui/components/ui/button";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -10,8 +11,9 @@ import {
   DialogTitle,
 } from "@subboost/ui/components/ui/dialog";
 import { Input } from "@subboost/ui/components/ui/input";
-import { Label } from "@subboost/ui/components/ui/label";
+import { FormField } from "@subboost/ui/components/ui/form-field";
 import { Switch } from "@subboost/ui/components/ui/switch";
+import { SwitchField } from "@subboost/ui/components/ui/switch-field";
 import { SmartNodeMatchingHelp } from "@subboost/ui/components/subscription/smart-node-matching-help";
 import {
   getAutoUpdateIntervalPolicyMinLabel,
@@ -19,6 +21,11 @@ import {
   type AutoUpdateIntervalPolicy,
 } from "@subboost/core/subscription/auto-update-interval";
 import type { Subscription } from "./dashboard-types";
+import {
+  buildNodeQuotaWarning,
+  buildQuotaDisabledRecoveryText,
+  isNodeQuotaAutoUpdateDisabled,
+} from "./dashboard-auto-update-warning";
 
 type Props = {
   open: boolean;
@@ -34,6 +41,8 @@ type Props = {
   setAutoUpdateHours: (value: number) => void;
   savingSettings: boolean;
   onSave: () => void;
+  onResetLink?: () => void;
+  resettingLink?: boolean;
   userIsAdmin: boolean;
   autoUpdatePolicy?: AutoUpdateIntervalPolicy;
 };
@@ -52,13 +61,18 @@ export function SubscriptionSettingsDialog({
   setAutoUpdateHours,
   savingSettings,
   onSave,
+  onResetLink,
+  resettingLink = false,
   userIsAdmin,
   autoUpdatePolicy,
 }: Props) {
   const policy = autoUpdatePolicy ?? resolveAutoUpdateIntervalPolicy(userIsAdmin);
+  const busy = savingSettings || resettingLink;
+  const quotaWarning = subscription ? buildNodeQuotaWarning(subscription.autoUpdateState) : null;
+  const quotaDisabled = subscription ? isNodeQuotaAutoUpdateDisabled(subscription.autoUpdateState) : false;
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+    <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
+      <DialogContent className="flex flex-col overflow-hidden sm:max-w-md">
         <DialogHeader>
           <DialogTitle>订阅设置</DialogTitle>
           <DialogDescription>
@@ -66,62 +80,78 @@ export function SubscriptionSettingsDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4 py-2">
-          <div className="space-y-2">
-            <Label>订阅名称</Label>
+        <DialogBody className="space-y-4 py-2">
+          <FormField label="订阅名称" className="grid-cols-[9rem_minmax(0,1fr)] items-center">
             <Input
               value={settingsName}
               onChange={(e) => setSettingsName(e.target.value)}
               maxLength={100}
               placeholder="例如：我的配置"
+              disabled={busy}
             />
-          </div>
+          </FormField>
 
           <div className="flex items-center justify-between gap-4">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <p className="text-sm text-white/70">更新时智能匹配节点</p>
+                <p className="text-sm text-fg-70">更新时智能匹配节点</p>
                 <SmartNodeMatchingHelp enabled={smartNodeMatchingEnabled} />
               </div>
             </div>
-            <Switch checked={smartNodeMatchingEnabled} onCheckedChange={setSmartNodeMatchingEnabled} />
+            <Switch
+              checked={smartNodeMatchingEnabled}
+              onCheckedChange={setSmartNodeMatchingEnabled}
+              aria-label="更新时智能匹配节点"
+              disabled={busy}
+            />
           </div>
 
-          <div className="flex items-center justify-between gap-4">
-            <div className="min-w-0">
-              <p className="text-sm text-white/70">启用自动更新</p>
-              <p className="text-xs text-white/40 mt-1">开启后服务器会按间隔刷新缓存</p>
-            </div>
-            <Switch checked={autoUpdateEnabled} onCheckedChange={setAutoUpdateEnabled} />
-          </div>
+          <SwitchField
+            label="启用自动更新"
+            appearance="plain"
+            checked={autoUpdateEnabled}
+            onCheckedChange={setAutoUpdateEnabled}
+            disabled={busy}
+          />
 
           {!autoUpdateEnabled && subscription?.autoUpdateState.disabledAt && subscription.autoUpdateState.disabledReason && (
             <div className="rounded-md border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-100">
-              自动更新已关闭：{subscription.autoUpdateState.disabledReason}。当前可用配置仍会保留；检查订阅 URL 后可重新开启自动更新。
+              {quotaDisabled
+                ? `自动更新已关闭：${buildQuotaDisabledRecoveryText(subscription.autoUpdateState)}`
+                : `自动更新已关闭：${subscription.autoUpdateState.disabledReason}。当前可用配置仍会保留；检查订阅 URL 后可重新开启自动更新。`}
+            </div>
+          )}
+
+          {autoUpdateEnabled && quotaWarning && (
+            <div className="rounded-md border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-100">
+              {quotaWarning}。当前可用配置仍会保留；恢复到额度内后，下一次成功更新会自动清除这条警告。
             </div>
           )}
 
           {autoUpdateEnabled && (
-            <div className="space-y-2">
-              <Label>自动更新间隔（小时）</Label>
+            <FormField label="自动更新间隔（小时）" className="grid-cols-[9rem_minmax(0,1fr)] items-center">
               <Input
                 type="number"
                 min={policy.minHours}
                 step={policy.stepHours}
                 value={autoUpdateHours}
                 onChange={(e) => setAutoUpdateHours(Number(e.target.value))}
+                disabled={busy}
               />
-            </div>
+            </FormField>
           )}
-        </div>
+        </DialogBody>
 
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={savingSettings}>
-            取消
-          </Button>
-          <Button onClick={onSave} disabled={savingSettings}>
-            {savingSettings ? "保存中..." : "保存"}
-          </Button>
+        <DialogFooter className="flex-row flex-wrap items-center justify-between gap-2 sm:justify-between">
+          {onResetLink && (
+            <Button variant="outline" className="border-red-400/60 text-red-400 hover:border-red-400 hover:bg-red-500/10 hover:text-red-300" onClick={onResetLink} disabled={busy}>
+              {resettingLink ? "重置中..." : "重置订阅链接"}
+            </Button>
+          )}
+          <div className="ml-auto flex gap-2">
+            <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>取消</Button>
+            <Button onClick={onSave} disabled={busy}>{savingSettings ? "保存中..." : "保存"}</Button>
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

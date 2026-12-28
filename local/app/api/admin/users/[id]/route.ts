@@ -1,5 +1,5 @@
 import { withCurrentSiteAdmin } from "@local/lib/api-auth";
-import { apiError, json, readJsonBody } from "@local/lib/http";
+import { apiError, json, jsonBodyError, LOCAL_JSON_BODY_LIMITS, readJsonBody } from "@local/lib/http";
 import { deleteManagedUser, updateManagedUser } from "@local/lib/user-admin-service";
 import { LocalUserPolicyError } from "@local/lib/user-quota";
 
@@ -8,8 +8,12 @@ type RouteContext = { params: Promise<{ id: string }> };
 export async function PATCH(request: Request, { params }: RouteContext) {
   const { id } = await params;
   return withCurrentSiteAdmin(async () => {
-    const body = await readJsonBody(request);
-    if (!body) return apiError("Invalid JSON body.", "BAD_REQUEST", 400);
+    const parsedBody = await readJsonBody(request, LOCAL_JSON_BODY_LIMITS.small);
+    if (!parsedBody.ok) return jsonBodyError(parsedBody);
+    const body = parsedBody.value;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return apiError("Invalid JSON body.", "BAD_REQUEST", 400);
+    }
     try {
       const user = await updateManagedUser(id, body);
       if (!user) return apiError("User not found.", "NOT_FOUND", 404);

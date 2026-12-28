@@ -47,6 +47,15 @@ export function isUserExpired(user: Pick<LocalUserQuotaFields, "isAdmin" | "expi
   return user.expiresAt.getTime() <= now.getTime();
 }
 
+export function isEffectiveAdmin(
+  user: Pick<LocalUserQuotaFields, "isAdmin" | "expiresAt">,
+  now = new Date()
+): boolean {
+  if (user.isAdmin !== true) return false;
+  if (user.expiresAt && user.expiresAt.getTime() <= now.getTime()) return false;
+  return true;
+}
+
 export function buildExpiredPlaceholderNode(): ParsedNode {
   return {
     name: EXPIRED_NODE_NAME,

@@ -1,5 +1,5 @@
 import { getOptionalCurrentAdmin, localAdminRequiredResponse, withCurrentAdmin } from "@local/lib/api-auth";
-import { apiError, json, readJsonBody } from "@local/lib/http";
+import { apiError, json, jsonBodyError, LOCAL_JSON_BODY_LIMITS, readJsonBody } from "@local/lib/http";
 import { LocalUserPolicyError } from "@local/lib/user-quota";
 import {
   createTemplate,
@@ -52,11 +52,14 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   return withCurrentAdmin(async (admin) => {
-    const body = await readJsonBody(request);
-    if (!body) return apiError("Invalid JSON body.", "BAD_REQUEST", 400);
+    const parsedBody = await readJsonBody(request, LOCAL_JSON_BODY_LIMITS.template);
+    if (!parsedBody.ok) return jsonBodyError(parsedBody);
+    if (!parsedBody.value || typeof parsedBody.value !== "object" || Array.isArray(parsedBody.value)) {
+      return apiError("Invalid JSON body.", "BAD_REQUEST", 400);
+    }
 
     try {
-      const template = await createTemplate(admin.id, body);
+      const template = await createTemplate(admin.id, parsedBody.value);
       return json({ template }, 201);
     } catch (error) {
       if (error instanceof LocalUserPolicyError) return apiError(error.message, error.code, error.status);
@@ -70,8 +73,13 @@ export async function DELETE(request: Request) {
     const id = new URL(request.url).searchParams.get("id")?.trim() || "";
     if (!id) return apiError("Template ID required.", "BAD_REQUEST", 400);
 
-    const deleted = await deleteTemplate(admin.id, id);
-    if (!deleted) return apiError("Template not found.", "NOT_FOUND", 404);
-    return json({ success: true });
+    try {
+      const deleted = await deleteTemplate(admin.id, id);
+      if (!deleted) return apiError("Template not found.", "NOT_FOUND", 404);
+      return json({ success: true });
+    } catch (error) {
+      if (error instanceof LocalUserPolicyError) return apiError(error.message, error.code, error.status);
+      return apiError(error instanceof Error ? error.message : "Unable to delete template.", "BAD_REQUEST", 400);
+    }
   });
 }

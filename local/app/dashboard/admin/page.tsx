@@ -194,10 +194,10 @@ export default function AdminUsersPage() {
   };
 
   if (isLoading || !user) {
-    return <div className="container mx-auto px-4 py-10 text-white/60">加载中…</div>;
+    return <div className="container mx-auto px-4 py-10 text-fg-60">加载中…</div>;
   }
   if (!user.isAdmin) {
-    return <div className="container mx-auto px-4 py-10 text-white/60">无权限访问管理页面</div>;
+    return <div className="container mx-auto px-4 py-10 text-fg-60">无权限访问管理页面</div>;
   }
 
   return (
@@ -205,7 +205,7 @@ export default function AdminUsersPage() {
       <div className="mb-8 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="mb-1 text-2xl font-bold">管理页面</h1>
-          <p className="text-white/50">创建普通用户，并设置订阅/节点/模板/导入源配额与到期时间</p>
+          <p className="text-fg-50">创建普通用户，并设置订阅/节点/模板/导入源配额与到期时间</p>
         </div>
         <Button variant="outline" className="gap-2" onClick={() => void loadUsers()} disabled={loadingUsers}>
           <RefreshCw className={`h-4 w-4 ${loadingUsers ? "animate-spin" : ""}`} />
@@ -309,7 +309,7 @@ export default function AdminUsersPage() {
                   value={form.expiresAt}
                   onChange={(e) => setForm((prev) => ({ ...prev, expiresAt: e.target.value }))}
                 />
-                <p className="text-xs text-white/40">留空表示永不过期。到期后不可编辑订阅，YAML 仅保留「已到期」节点。</p>
+                <p className="text-xs text-fg-40">留空表示永不过期。到期后不可编辑订阅，YAML 仅保留「已到期」节点。</p>
               </div>
               <div className="flex flex-wrap gap-2">
                 <Button type="submit" className="gap-2" disabled={saving}>
@@ -331,12 +331,12 @@ export default function AdminUsersPage() {
             <CardTitle className="text-base">用户列表</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
-            {loadingUsers && <p className="text-sm text-white/50">加载用户中…</p>}
-            {!loadingUsers && users.length === 0 && <p className="text-sm text-white/50">暂无用户</p>}
+            {loadingUsers && <p className="text-sm text-fg-50">加载用户中…</p>}
+            {!loadingUsers && users.length === 0 && <p className="text-sm text-fg-50">暂无用户</p>}
             {users.map((item) => (
               <div
                 key={item.id}
-                className="rounded-xl border border-white/10 bg-white/[0.03] p-4"
+                className="rounded-xl border border-ink/10 bg-ink/5 p-4"
               >
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                   <div>
@@ -349,11 +349,11 @@ export default function AdminUsersPage() {
                         <span className="rounded-full bg-rose-500/20 px-2 py-0.5 text-xs text-rose-200">已到期</span>
                       )}
                     </div>
-                    <p className="mt-1 text-sm text-white/50">
+                    <p className="mt-1 text-sm text-fg-50">
                       订阅 {item.subscriptionCount}/{item.maxSubscriptions} · 节点上限 {item.maxNodesPerSubscription}/订阅 · 模板{" "}
                       {item.templateCount}/{item.maxCustomTemplates} · 导入源 {item.maxImportSourcesPerType}/每种
                     </p>
-                    <p className="mt-1 flex items-center gap-1 text-sm text-white/50">
+                    <p className="mt-1 flex items-center gap-1 text-sm text-fg-50">
                       <CalendarClock className="h-3.5 w-3.5" />
                       到期：{formatExpiry(item.expiresAt, item.isExpired)}
                     </p>

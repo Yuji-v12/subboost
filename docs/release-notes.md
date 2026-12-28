@@ -1,43 +1,23 @@
-# SubBoost v2.6.0
+# SubBoost v2.12.0
 
 ## 中文
 
-### 更新重点
+- 新增 Tailscale 节点配置与表单编辑，可在订阅源中单独管理 Tailscale 节点。认证密钥会随订阅配置传递，请妥善保管订阅链接。
+- 改善规则和代理组编辑，修复移动、停用及重命名后的规则目标、顺序和引用保持问题。
+- 首页模板选择支持“我的模板”，修复应用模板后覆盖正在编辑的订阅信息的问题。
+- 完善未保存内容提醒，并改善短屏弹窗和长节点列表的操作体验。
+- 改善自部署更新与访问地址处理，更新时保留自定义端口绑定。
+- 加强登录、订阅解析和规则获取的安全性，并更新受影响的依赖。
 
-SubBoost v2.6.0 改进了高级代理组的成员管理，并增强多种订阅格式和 ECH 参数的兼容性。自部署备份流程也更加可靠。建议 v2.5.1 用户升级。
-
-### 主要变化
-
-- 高级代理组现在可以一键添加或移除全部节点、全部代理组，并可恢复默认成员；批量添加代理组时会自动跳过可能形成循环引用的项目。
-- 代理组成员区域会分别显示节点数和代理组数，代理组卡片的节点统计只计算真实节点，不再把 `DIRECT`、`REJECT` 或其它代理组引用计入节点数量。
-- 改进 Clash/Mihomo YAML 导入兼容性，可识别以单行对象列表书写的节点配置，并容忍这类列表中常见的缩进不一致。
-- 修复 VMess、VLESS、Trojan 和 AnyTLS 分享链接中的 ECH 查询服务器名称在转换时丢失的问题。
-- 自部署备份现在会在数据库导出失败时安全终止，不再把不完整文件当作成功备份；备份保留数量可通过 `SUBBOOST_BACKUP_RETENTION_COUNT` 调整，默认仍保留 10 份。
-
-### 升级说明
-
-- 建议升级前备份 `/opt/subboost/.env` 和数据库，方便需要时回滚。
-- 现有 v2.5.1 自部署实例可以继续使用 `subboost update` 更新。
-- 本次升级不要求手动迁移数据库，也不要求新增环境变量；只有需要修改默认备份保留数量时，才需要设置 `SUBBOOST_BACKUP_RETENTION_COUNT`。
-- 现有订阅、模板、规则和高级代理组配置保持兼容，不会因为升级自动改写成员选择。
+升级说明：建议先备份现有实例，再通过 `subboost update` 更新。
 
 ## English
 
-### Highlights
+- Added Tailscale node configuration and form editing, with separate management of Tailscale nodes within subscription sources. Authentication keys are included in subscription configurations, so keep subscription links private.
+- Improved rule and proxy group editing, fixing target, order, and reference preservation after moving, disabling, or renaming entries.
+- Added “My Templates” to the home template picker and fixed applied templates overwriting information for the subscription being edited.
+- Improved unsaved input warnings and made dialogs on short screens and long node lists easier to use.
+- Improved self-hosted updates and access URL handling, preserving custom port bindings during updates.
+- Strengthened login, subscription parsing, and rule fetching security, and updated affected dependencies.
 
-SubBoost v2.6.0 improves member management for advanced proxy groups and expands compatibility with several subscription formats and ECH parameters. It also makes self-hosted backups more reliable. Users on v2.5.1 are encouraged to upgrade.
-
-### Main Changes
-
-- Advanced proxy groups can now add or remove all nodes or all proxy groups in one action, and restore their default members. Bulk proxy-group additions automatically skip entries that could create circular references.
-- Proxy-group member sections now show separate node and proxy-group counts. Node totals on proxy-group cards count real nodes only, excluding `DIRECT`, `REJECT`, and references to other proxy groups.
-- Improved Clash/Mihomo YAML import compatibility for node configurations written as lists of single-line objects, including common indentation inconsistencies in those lists.
-- Fixed ECH query server names being lost when converting VMess, VLESS, Trojan, and AnyTLS share links.
-- Self-hosted backups now stop safely when the database export fails instead of treating an incomplete file as a successful backup. Backup retention can be adjusted with `SUBBOOST_BACKUP_RETENTION_COUNT`, while the default remains 10 backups.
-
-### Upgrade Notes
-
-- Back up `/opt/subboost/.env` and the database before upgrading so rollback is easier if needed.
-- Existing v2.5.1 self-hosted installations can continue to update with `subboost update`.
-- This upgrade does not require a manual database migration or a new environment variable. Set `SUBBOOST_BACKUP_RETENTION_COUNT` only if you want to change the default backup retention count.
-- Existing subscriptions, templates, rules, and advanced proxy-group configurations remain compatible, and upgrading does not automatically rewrite member selections.
+Upgrade: Back up the existing instance, then update with `subboost update`.

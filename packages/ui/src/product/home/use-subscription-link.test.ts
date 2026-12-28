@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useUIStore } from "@subboost/ui/store/ui-store";
 import { useSubscriptionLink } from "./use-subscription-link";
 import { makeAdapter, makeOptions, response } from "./use-subscription-link.test-helpers";
 
@@ -31,6 +32,8 @@ const mocks = vi.hoisted(() => {
     useConfigStore,
     useProductInteractionAdapter: vi.fn(() => bag.interactions),
     useCallback: vi.fn((callback: unknown) => callback),
+    // Effects never run; the last call's dependencies show what the unapplied-input guard sees.
+    useEffect: vi.fn(),
     useMemo: vi.fn((factory: () => unknown) => factory()),
     useState: vi.fn((initial: unknown) => {
       const index = bag.stateIndex;
@@ -48,6 +51,7 @@ const mocks = vi.hoisted(() => {
 
 vi.mock("react", () => ({
   useCallback: mocks.useCallback,
+  useEffect: mocks.useEffect,
   useMemo: mocks.useMemo,
   useState: mocks.useState,
 }));
@@ -102,10 +106,13 @@ describe("useSubscriptionLink", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetHookState();
+    useUIStore.setState({ savedDraftSignature: null });
     mocks.bag.storeState = {
       proxyGroupAdvanced: { auto: { includeRegex: "Fast" } },
       proxyGroupAdvancedModeEnabled: true,
       proxyGroupOrder: ["select", "auto"],
+      nodeNameFilter: { enabled: false, excludeRegexes: [] },
+      groupListeners: [{ id: "gl-1", target: { kind: "module", id: "auto" }, port: 7891 }],
     };
     originalWindow = globalThis.window;
     originalNavigator = globalThis.navigator;
@@ -120,6 +127,7 @@ describe("useSubscriptionLink", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     Object.defineProperty(globalThis, "window", {
       configurable: true,
       value: originalWindow,
@@ -179,6 +187,16 @@ describe("useSubscriptionLink", () => {
       mode: "advanced",
       result: "opened",
     });
+
+    // Leaving the page warns only once a dialog setting differs from what it opened with.
+    const guardActive = () => mocks.useEffect.mock.calls.at(-1)?.[1];
+    expect(guardActive()).toEqual([false]);
+    hook.setSubscriptionName("renamed");
+    hook = useRenderedHook({ editingSubscription });
+    expect(guardActive()).toEqual([true]);
+    hook.setSubscriptionName("");
+    hook = useRenderedHook({ editingSubscription });
+    expect(guardActive()).toEqual([false]);
   });
 
   it("opens the save requirement flow and continues after acceptance", async () => {
@@ -259,7 +277,9 @@ describe("useSubscriptionLink", () => {
             proxyGroupAdvanced: { auto: { includeRegex: "Fast" } },
             proxyGroupAdvancedModeEnabled: true,
             listenerPorts: { "Node A": 41000 },
+            groupListeners: [{ id: "gl-1", target: { kind: "module", id: "auto" }, port: 7891 }],
             proxyGroupOrder: ["select", "auto"],
+            nodeNameFilter: { enabled: false, excludeRegexes: [] },
           }),
         }),
       })
@@ -268,6 +288,25 @@ describe("useSubscriptionLink", () => {
     expect(mocks.bag.interactions.subscriptionLinkSaved).toHaveBeenCalledWith(
       expect.objectContaining({ result: "success", autoUpdateEnabled: true })
     );
+  });
+
+  it.each(["success", "unauthorized", "rejected"])("ignores a late %s save after the draft is reset", async (kind) => {
+    const clearUser = vi.fn();
+    const adapter = makeAdapter({ saveSubscription: vi.fn(async () => {
+      mocks.bag.storeState.draftRevision = 1;
+      if (kind === "rejected") throw new Error("late request");
+      return response(kind === "unauthorized" ? 401 : 200, { subscription: { token: "late", subscriptionUrl: "https://local.subboost.test/s/late" } });
+    }) });
+    let hook = useRenderedHook({ subscriptionAdapter: adapter, clearUser });
+    hook.setSubscriptionName("Saved draft");
+    hook = useRenderedHook({ subscriptionAdapter: adapter, clearUser });
+    await hook.handleCreateSubscription();
+    hook = useRenderedHook({ subscriptionAdapter: adapter, clearUser });
+    expect(hook.subscriptionUrl).toBe("");
+    expect(clearUser).not.toHaveBeenCalled();
+    expect(mocks.toast).not.toHaveBeenCalled();
+    expect(mocks.bag.interactions.subscriptionLinkSaved).not.toHaveBeenCalled();
+    expect(useUIStore.getState().savedDraftSignature).toBeNull();
   });
 
   it("allows adapter-specific decimal auto-update intervals", async () => {
@@ -362,6 +401,10 @@ describe("useSubscriptionLink", () => {
 
   it("persists resolved per-source subscription info for one source among multiple imports", async () => {
     const adapter = makeAdapter();
+    mocks.bag.storeState.nodeNameFilter = {
+      enabled: true,
+      excludeRegexes: ["^剩余流量", "^套餐流量", "^套餐到期"],
+    };
     const storeSources = [
       {
         id: "source-1",
@@ -416,6 +459,11 @@ describe("useSubscriptionLink", () => {
       download: 0,
       total: 10 * 1024 ** 3,
       expire: 1893499200,
+    });
+    expect(payload.nodes).toEqual(nodes);
+    expect(payload.config.nodeNameFilter).toEqual({
+      enabled: true,
+      excludeRegexes: ["^剩余流量", "^套餐流量", "^套餐到期"],
     });
     expect(payload.config.sources).toEqual([
       expect.objectContaining({
@@ -537,6 +585,8 @@ describe("useSubscriptionLink", () => {
     expect(mocks.bag.interactions.subscriptionLinkSaved).toHaveBeenCalledWith(
       expect.objectContaining({ flow: "update", result: "success" })
     );
+    // The saved content no longer triggers the leave-page warning.
+    expect(useUIStore.getState().savedDraftSignature).toEqual(expect.any(String));
 
     resetHookState();
     const validationAdapter = makeAdapter({ saveSubscription: vi.fn(async () => response(400, { error: "bad input" })) });
@@ -573,8 +623,46 @@ describe("useSubscriptionLink", () => {
     );
   });
 
-  it("ignores empty copy requests and handles copy failures for editing links", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => undefined);
+  it("falls back to legacy copy for subscription links on non-secure origins", async () => {
+    const textarea = {
+      value: "",
+      style: {} as Record<string, string>,
+      setAttribute: vi.fn(),
+      select: vi.fn(),
+      setSelectionRange: vi.fn(),
+      remove: vi.fn(),
+    };
+    const execCommand = vi.fn(() => true);
+    vi.stubGlobal("navigator", {});
+    vi.stubGlobal("document", {
+      createElement: vi.fn(() => textarea),
+      body: { appendChild: vi.fn() },
+      execCommand,
+    });
+
+    const editingSubscription = {
+      id: "sub-1",
+      token: "token-1",
+      name: "Existing",
+      autoUpdateInterval: null,
+      smartNodeMatchingEnabled: true,
+    };
+    let hook = useRenderedHook({ editingSubscription });
+    hook.setSubscriptionUrl("http://local.subboost.test/s/token-1");
+    hook = useRenderedHook({ editingSubscription });
+
+    await hook.handleCopyUrl();
+
+    expect(textarea.value).toBe("http://local.subboost.test/s/token-1");
+    expect(execCommand).toHaveBeenCalledWith("copy");
+    expect(mocks.bag.interactions.subscriptionLinkCopied).toHaveBeenCalledWith({
+      flow: "update",
+      mode: "quick",
+    });
+    expect(mocks.toast).not.toHaveBeenCalledWith(expect.objectContaining({ variant: "destructive" }));
+  });
+
+  it("ignores empty copy requests and reports copy failures for editing links", async () => {
     await useRenderedHook().handleCopyUrl();
     expect(globalThis.navigator.clipboard.writeText).not.toHaveBeenCalled();
 
@@ -594,7 +682,10 @@ describe("useSubscriptionLink", () => {
     await hook.handleCopyUrl();
 
     expect(globalThis.navigator.clipboard.writeText).toHaveBeenCalledWith("https://subboost.test/s/token-1");
-    expect(console.error).toHaveBeenCalledWith("Copy error:", error);
+    expect(mocks.toast).toHaveBeenCalledWith({
+      title: "复制失败，请手动复制订阅链接",
+      variant: "destructive",
+    });
     expect(mocks.bag.interactions.subscriptionLinkCopied).not.toHaveBeenCalledWith(
       expect.objectContaining({ flow: "update" })
     );

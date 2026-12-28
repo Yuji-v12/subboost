@@ -24,6 +24,7 @@ import {
 } from "@subboost/core/subscription/subscription-response-info";
 import type { SubscriptionImportErrorCategory } from "@subboost/core/subscription/import-error";
 import type { ParsedNode } from "@subboost/core/types/node";
+import { composeNodeNameRenameMaps } from "@subboost/core/subscription/node-name-references";
 import { normalizeSavedSourcesForPersistence, type SavedSource, type SavedSourceType } from "./saved-sources";
 
 type UrlNodeFetchResult = {
@@ -40,6 +41,12 @@ type UrlNodeFetchResult = {
   } | null;
   publicReason?: string | null;
   responseStatus?: number;
+};
+
+type UrlRefreshState = {
+  source: SavedSource;
+  fetchedOk: boolean;
+  contentUserInfo: SubscriptionUserInfo;
 };
 
 export type RefreshNodeSnapshotFailedSource = {
@@ -62,6 +69,7 @@ export type RefreshNodeSnapshotOptions = {
 
 export type RefreshNodeSnapshotResult = {
   nodes: ParsedNode[];
+  renameMap?: ReadonlyMap<string, string>;
   subscriptionInfo: SubscriptionResponseInfo;
   savedSources: SavedSource[];
   attemptedUrlFetch: boolean;
@@ -141,6 +149,7 @@ export async function refreshNodeSnapshot(
   let detachedSourceCount = 0;
   let failedSourceCount = 0;
   const failedSources: RefreshNodeSnapshotFailedSource[] = [];
+  let renameMap = new Map<string, string>();
 
   const recordFailedSource = (
     source: SavedSource,
@@ -167,6 +176,8 @@ export async function refreshNodeSnapshot(
     mergeStableMetadataValue(planNameState, responseInfo.planName);
   };
 
+  const sourceUserInfoContributions = new Map<string, SubscriptionUserInfo>();
+
   const updateSourceSubscriptionInfo = (sourceId: string, info: SubscriptionUserInfo | undefined) => {
     const index = refreshedSavedSources.findIndex((source) => source.id === sourceId);
     if (index < 0) return;
@@ -187,17 +198,51 @@ export async function refreshNodeSnapshot(
     });
   };
 
-  const mergeSourceSubscriptionInfo = (sourceId: string, info: SubscriptionUserInfo | undefined) => {
-    updateSourceSubscriptionInfo(sourceId, info);
+  const setSourceSubscriptionInfo = (
+    sourceId: string,
+    info: SubscriptionUserInfo | undefined,
+    options: { updateSnapshot?: boolean } = {}
+  ) => {
     const normalized = normalizeSubscriptionUserInfo(info);
-    if (hasSubscriptionUserInfo(normalized)) {
-      mergeSubscriptionUserInfo(subscriptionInfo, normalized);
+    if (options.updateSnapshot !== false) updateSourceSubscriptionInfo(sourceId, normalized);
+    if (hasSubscriptionUserInfo(normalized)) sourceUserInfoContributions.set(sourceId, normalized);
+    else sourceUserInfoContributions.delete(sourceId);
+  };
+
+  const combineSourceUserInfo = (
+    preferred: SubscriptionUserInfo | undefined,
+    fallback: SubscriptionUserInfo | undefined
+  ): SubscriptionUserInfo => {
+    const normalized = normalizeSubscriptionUserInfo(fallback);
+    const preferredNormalized = normalizeSubscriptionUserInfo(preferred);
+    for (const key of ["upload", "download", "total", "expire"] as const) {
+      const value = preferredNormalized[key];
+      if (typeof value === "number") normalized[key] = value;
     }
+    return normalizeSubscriptionUserInfo(normalized);
+  };
+
+  const fetchSupplementalHeaders = async (source: SavedSource) => {
+    if (typeof options.fetchUrlUserInfo !== "function") return undefined;
+    try {
+      return await options.fetchUrlUserInfo(source);
+    } catch {
+      return undefined;
+    }
+  };
+
+  const supplementalUserInfoFromHeaders = (headers: Record<string, string> | undefined) => {
+    if (!headers) return undefined;
+    mergeResponseMetadata(headers);
+    const header = headers["subscription-userinfo"];
+    return header ? resolveSubscriptionUserInfo(parseSubscriptionUserInfo(header)) : undefined;
   };
 
   const shouldFetchSupplementalUserInfoForSource = (source: SavedSource): boolean => {
     return Boolean(source.userinfoUrl || source.userinfoUserAgent);
   };
+
+  const urlRefreshStates = new Map<string, UrlRefreshState>();
 
   for (const source of savedSources) {
     if (source.type === "url" && source.useProxyProviders) {
@@ -211,15 +256,8 @@ export async function refreshNodeSnapshot(
         typeof options.fetchUrlUserInfo === "function" &&
         shouldFetchSupplementalUserInfoForSource(source)
       ) {
-        const headers = await options.fetchUrlUserInfo(source);
-        if (headers) {
-          mergeResponseMetadata(headers);
-          const header = headers["subscription-userinfo"];
-          mergeSourceSubscriptionInfo(
-            source.id,
-            header ? resolveSubscriptionUserInfo(parseSubscriptionUserInfo(header)) : undefined
-          );
-        }
+        const info = supplementalUserInfoFromHeaders(await fetchSupplementalHeaders(source));
+        if (hasSubscriptionUserInfo(info)) setSourceSubscriptionInfo(source.id, info);
       }
       continue;
     }
@@ -235,11 +273,14 @@ export async function refreshNodeSnapshot(
         rawUserInfo,
         fetched.ok ? fetched.nodes : []
       );
-      if (hasSubscriptionUserInfo(resolvedUserInfo)) {
-        mergeSubscriptionUserInfo(subscriptionInfo, resolvedUserInfo);
-      }
+      const fetchedOk = fetched.ok && fetched.nodes.length > 0;
+      urlRefreshStates.set(source.id, {
+        source,
+        fetchedOk,
+        contentUserInfo: resolvedUserInfo,
+      });
 
-      if (!fetched.ok || fetched.nodes.length === 0) {
+      if (!fetchedOk) {
         const errorInfo = fetched.errorInfo ?? null;
         const firstParseError =
           Array.isArray(fetched.errors) && typeof fetched.errors[0] === "string"
@@ -258,7 +299,6 @@ export async function refreshNodeSnapshot(
         });
         continue;
       }
-      updateSourceSubscriptionInfo(source.id, resolvedUserInfo);
 
       const parsedNodes = prepareSourceParsedNodes(fetched.nodes, {
         currentTag: source.tag,
@@ -279,6 +319,7 @@ export async function refreshNodeSnapshot(
         deletedNodes,
       });
 
+      renameMap = composeNodeNameRenameMaps(renameMap, merged.renameMap);
       currentNodes = merged.nodes;
       usedUrlFetch = true;
       refreshedSourceCount += 1;
@@ -289,14 +330,11 @@ export async function refreshNodeSnapshot(
     try {
       const parsed = parseSubscription(source.content);
       const resolvedUserInfo = resolveSubscriptionUserInfo(undefined, parsed.nodes);
-      if (hasSubscriptionUserInfo(resolvedUserInfo)) {
-        mergeSubscriptionUserInfo(subscriptionInfo, resolvedUserInfo);
-      }
       if (parsed.nodes.length === 0) {
         recordFailedSource(source, "未解析到可用节点", { errorCategory: "parse" });
         continue;
       }
-      updateSourceSubscriptionInfo(source.id, resolvedUserInfo);
+      setSourceSubscriptionInfo(source.id, resolvedUserInfo);
 
       const parsedNodes = prepareSourceParsedNodes(parsed.nodes, {
         currentTag: source.tag,
@@ -313,6 +351,7 @@ export async function refreshNodeSnapshot(
         deletedNodes,
       });
 
+      renameMap = composeNodeNameRenameMaps(renameMap, merged.renameMap);
       currentNodes = merged.nodes;
       refreshedSourceCount += 1;
       refreshedStaticSourceCount += 1;
@@ -323,27 +362,36 @@ export async function refreshNodeSnapshot(
     }
   }
 
-  if (
-    typeof options.fetchUrlUserInfo === "function" &&
-    usedUrlFetch &&
-    (
-      !hasSubscriptionUserInfo(subscriptionInfo) ||
-      savedSources.some((source) => source.type === "url" && shouldFetchSupplementalUserInfoForSource(source))
-    )
-  ) {
-    for (const source of savedSources) {
-      if (source.type !== "url" || source.useProxyProviders) continue;
-      if (!shouldFetchSupplementalUserInfoForSource(source) && hasSubscriptionUserInfo(subscriptionInfo)) continue;
-      const headers = await options.fetchUrlUserInfo(source);
-      if (!headers) continue;
-      mergeResponseMetadata(headers);
-      const header = headers["subscription-userinfo"];
-      mergeSourceSubscriptionInfo(
-        source.id,
-        header ? resolveSubscriptionUserInfo(parseSubscriptionUserInfo(header)) : undefined
-      );
+  const urlStates = Array.from(urlRefreshStates.values());
+  const hasContentUserInfo =
+    Array.from(sourceUserInfoContributions.values()).some(hasSubscriptionUserInfo) ||
+    urlStates.some((state) => hasSubscriptionUserInfo(state.contentUserInfo));
+
+  for (const state of urlStates) {
+    const { source } = state;
+    const shouldFetchSupplemental = shouldFetchSupplementalUserInfoForSource(source);
+    const canFetchSupplemental =
+      typeof options.fetchUrlUserInfo === "function" &&
+      usedUrlFetch &&
+      (shouldFetchSupplemental || !hasContentUserInfo);
+
+    const supplementalInfo = canFetchSupplemental
+      ? supplementalUserInfoFromHeaders(await fetchSupplementalHeaders(source))
+      : undefined;
+    // Keep the cached snapshot on failure, but aggregate only this refresh's data.
+    const finalInfo = combineSourceUserInfo(supplementalInfo, state.contentUserInfo);
+    setSourceSubscriptionInfo(source.id, finalInfo, {
+      updateSnapshot: state.fetchedOk || hasSubscriptionUserInfo(supplementalInfo),
+    });
+  }
+
+  const aggregateUserInfo: SubscriptionUserInfo = {};
+  for (const info of sourceUserInfoContributions.values()) {
+    if (hasSubscriptionUserInfo(info)) {
+      mergeSubscriptionUserInfo(aggregateUserInfo, info);
     }
   }
+  Object.assign(subscriptionInfo, aggregateUserInfo);
 
   if (!profileWebPageUrlState.conflicted && profileWebPageUrlState.value) {
     subscriptionInfo.profileWebPageUrl = profileWebPageUrlState.value;
@@ -354,6 +402,7 @@ export async function refreshNodeSnapshot(
 
   return {
     nodes: currentNodes,
+    renameMap,
     subscriptionInfo,
     savedSources: refreshedSavedSources,
     attemptedUrlFetch,

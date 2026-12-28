@@ -80,8 +80,8 @@ describe("LocalHeader", () => {
       label: "new",
       href: "https://github.com/SubBoost/subboost/releases/tag/v9.8.7",
       external: true,
-      title: "SubBoost v9.8.7 已发布",
-      ariaLabel: "SubBoost v9.8.7 已发布",
+      title: "超级机场 v9.8.7 已发布",
+      ariaLabel: "超级机场 v9.8.7 已发布",
     });
   });
 
@@ -106,8 +106,8 @@ describe("LocalHeader", () => {
       label: "new",
       href: "https://github.com/SubBoost/subboost/releases/latest",
       external: true,
-      title: "SubBoost 有新版本",
-      ariaLabel: "SubBoost 有新版本",
+      title: "超级机场 有新版本",
+      ariaLabel: "超级机场 有新版本",
     });
   });
 
