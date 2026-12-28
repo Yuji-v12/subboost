@@ -11,6 +11,7 @@ import { useUserStore } from "@subboost/ui/store/user-store";
 export default function SettingsPage() {
   const { user, fetchUser, logout } = useUserStore();
   const [allowUnsafeSubscriptionSources, setAllowUnsafeSubscriptionSources] = React.useState(false);
+  const [sourceImportCanManage, setSourceImportCanManage] = React.useState(false);
   const [sourceImportLoading, setSourceImportLoading] = React.useState(true);
   const [sourceImportSaving, setSourceImportSaving] = React.useState(false);
   const [sourceImportError, setSourceImportError] = React.useState<string | null>(null);
@@ -33,11 +34,19 @@ export default function SettingsPage() {
     void fetch("/api/settings/source-import", { cache: "no-store" })
       .then(async (response) => {
         if (!response.ok) throw new Error("Unable to load source import settings.");
-        const body = (await response.json()) as { allowUnsafeSubscriptionSources?: unknown };
+        const body = (await response.json()) as {
+          allowUnsafeSubscriptionSources?: unknown;
+          canManage?: unknown;
+        };
         if (typeof body.allowUnsafeSubscriptionSources !== "boolean") {
           throw new Error("Invalid source import settings response.");
         }
-        if (!cancelled) setAllowUnsafeSubscriptionSources(body.allowUnsafeSubscriptionSources);
+        if (!cancelled) {
+          setAllowUnsafeSubscriptionSources(body.allowUnsafeSubscriptionSources);
+          setSourceImportCanManage(
+            typeof body.canManage === "boolean" ? body.canManage : body.allowUnsafeSubscriptionSources === true
+          );
+        }
       })
       .catch(() => {
         if (!cancelled) setSourceImportError("加载失败，请刷新重试");
@@ -70,15 +79,22 @@ export default function SettingsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ allowUnsafeSubscriptionSources: checked }),
       });
-      if (!response.ok) throw new Error("Unable to save source import settings.");
-      const body = (await response.json()) as { allowUnsafeSubscriptionSources?: unknown };
+      if (!response.ok) {
+        const message = response.status === 403 ? "仅管理员可修改此设置" : "保存失败，请重试";
+        throw new Error(message);
+      }
+      const body = (await response.json()) as {
+        allowUnsafeSubscriptionSources?: unknown;
+        canManage?: unknown;
+      };
       if (typeof body.allowUnsafeSubscriptionSources !== "boolean") {
         throw new Error("Invalid source import settings response.");
       }
       setAllowUnsafeSubscriptionSources(body.allowUnsafeSubscriptionSources);
-    } catch {
+      if (typeof body.canManage === "boolean") setSourceImportCanManage(body.canManage);
+    } catch (error) {
       setAllowUnsafeSubscriptionSources(previousValue);
-      setSourceImportError("保存失败，请重试");
+      setSourceImportError(error instanceof Error && error.message === "仅管理员可修改此设置" ? error.message : "保存失败，请重试");
     } finally {
       setSourceImportSaving(false);
     }
@@ -141,9 +157,9 @@ export default function SettingsPage() {
           <CardContent className="space-y-2">
             <SwitchField
               label="允许本机和局域网订阅"
-              description="开启后，本机、局域网及其他保留地址都可作为订阅源。仅在信任来源时开启。"
+              description="仅管理员可配置。开启后，本机、局域网及其他保留地址都可作为订阅源。仅在信任来源时开启。"
               checked={allowUnsafeSubscriptionSources}
-              disabled={!user || sourceImportLoading || sourceImportSaving}
+              disabled={!user || !sourceImportCanManage || sourceImportLoading || sourceImportSaving}
               onCheckedChange={(checked) => void handleUnsafeSourceToggle(checked)}
             />
             {sourceImportError && <p className="text-xs text-red-300">{sourceImportError}</p>}

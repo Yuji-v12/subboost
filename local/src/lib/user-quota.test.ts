@@ -12,6 +12,7 @@ import {
   assertWithinTemplateQuota,
   buildExpiredClashYaml,
   buildExpiredPlaceholderNode,
+  isEffectiveAdmin,
   isUserExpired,
   quotaFromUser,
   type LocalUserQuotaFields,
@@ -48,6 +49,14 @@ describe("local user quota policy", () => {
     expect(isUserExpired(regular({ expiresAt: new Date("2026-07-23T00:00:01.000Z") }), now)).toBe(false);
     expect(isUserExpired(regular({ expiresAt: null }), now)).toBe(false);
     expect(isUserExpired(regular({ isAdmin: true, expiresAt: new Date("2020-01-01T00:00:00.000Z") }), now)).toBe(false);
+  });
+
+  it("treats only non-expired administrators as effective admins", () => {
+    const now = new Date("2026-07-23T00:00:00.000Z");
+    expect(isEffectiveAdmin({ isAdmin: true, expiresAt: null }, now)).toBe(true);
+    expect(isEffectiveAdmin({ isAdmin: true, expiresAt: new Date("2026-07-24T00:00:00.000Z") }, now)).toBe(true);
+    expect(isEffectiveAdmin({ isAdmin: true, expiresAt: new Date("2026-07-23T00:00:00.000Z") }, now)).toBe(false);
+    expect(isEffectiveAdmin({ isAdmin: false, expiresAt: null }, now)).toBe(false);
   });
 
   it("enforces subscription, node, template and import-source boundaries", () => {

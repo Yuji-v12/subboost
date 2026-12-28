@@ -580,6 +580,10 @@ describe("local subscription service", () => {
       errors: [],
       headers: { "subscription-userinfo": "upload=1; total=2048" },
     });
+    expect(mocks.importSourceUrlDirect).toHaveBeenLastCalledWith(
+      { url: "https://example.com/sub" },
+      "owner-1"
+    );
 
     mocks.importSourceUrlDirect.mockResolvedValueOnce({
       ok: false,
@@ -597,6 +601,10 @@ describe("local subscription service", () => {
     await expect(callbacks.fetchUrlUserInfo({ id: "source-1", type: "url", content: "", userinfoUrl: "x" } as any)).resolves.toEqual({
       "subscription-userinfo": "upload=1; total=2048",
     });
+    expect(mocks.fetchSourceUserInfoHeadersDirect).toHaveBeenLastCalledWith(
+      expect.objectContaining({ userinfoUrl: "x" }),
+      "owner-1"
+    );
 
     await callbacks.fetchUrlNodes({ id: "source-2", type: "url", content: "https://example.com/sub" } as any);
     expect(mocks.importSourceUrlDirect).toHaveBeenLastCalledWith({ url: "https://example.com/sub" }, "owner-1");

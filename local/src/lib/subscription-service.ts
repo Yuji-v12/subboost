@@ -358,11 +358,7 @@ export async function resetSubscriptionLink(ownerId: string, id: string, expecte
 export function buildSubscriptionFetchCallbacks(adminId: string) {
   return {
     fetchUrlNodes: async (source: SavedSource) => {
-      const imported = await importSourceUrlDirect({
-        url: source.content,
-        ...(source.userinfoUrl ? { userinfoUrl: source.userinfoUrl } : {}),
-        ...(source.userinfoUserAgent ? { userinfoUserAgent: source.userinfoUserAgent } : {}),
-      }, adminId);
+      const imported = await importSourceUrlDirect({ url: source.content }, adminId);
       if (imported.ok) {
         return {
           ok: true,

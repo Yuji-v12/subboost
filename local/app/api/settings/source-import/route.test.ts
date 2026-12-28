@@ -5,7 +5,7 @@ const mocks = vi.hoisted(() => ({
   prisma: {
     localAdmin: {
       findUnique: vi.fn(),
-      update: vi.fn(),
+      updateMany: vi.fn(),
     },
   },
 }));
@@ -19,6 +19,17 @@ vi.mock("@local/lib/prisma", () => ({
 }));
 
 import { GET, PATCH } from "./route";
+
+const effectiveAdmin = {
+  id: "admin-1",
+  username: "admin",
+  isAdmin: true,
+  expiresAt: null,
+  maxSubscriptions: 9999,
+  maxNodesPerSubscription: 10000,
+  maxCustomTemplates: 9999,
+  maxImportSourcesPerType: 9999,
+};
 
 async function readJson(response: Response) {
   return { status: response.status, body: await response.json() };
@@ -35,7 +46,7 @@ function patchRequest(body: string) {
 describe("local source import settings route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.getCurrentAdmin.mockResolvedValue({ id: "admin-1", username: "admin" });
+    mocks.getCurrentAdmin.mockResolvedValue(effectiveAdmin);
   });
 
   it("requires the local administrator for reads and writes", async () => {
@@ -50,39 +61,98 @@ describe("local source import settings route", () => {
       body: { error: "Authentication required.", code: "UNAUTHORIZED" },
     });
     expect(mocks.prisma.localAdmin.findUnique).not.toHaveBeenCalled();
-    expect(mocks.prisma.localAdmin.update).not.toHaveBeenCalled();
+    expect(mocks.prisma.localAdmin.updateMany).not.toHaveBeenCalled();
   });
 
-  it("returns the persisted setting", async () => {
+  it("returns the effective persisted setting for an effective admin", async () => {
     mocks.prisma.localAdmin.findUnique.mockResolvedValueOnce({
       allowUnsafeSubscriptionSources: true,
+      isAdmin: true,
+      expiresAt: null,
     });
 
     await expect(readJson(await GET())).resolves.toEqual({
       status: 200,
-      body: { allowUnsafeSubscriptionSources: true },
+      body: { allowUnsafeSubscriptionSources: true, canManage: true },
     });
     expect(mocks.prisma.localAdmin.findUnique).toHaveBeenCalledWith({
       where: { id: "admin-1" },
-      select: { allowUnsafeSubscriptionSources: true },
+      select: { allowUnsafeSubscriptionSources: true, isAdmin: true, expiresAt: true },
     });
   });
 
-  it("updates the setting with a boolean value", async () => {
-    mocks.prisma.localAdmin.update.mockResolvedValueOnce({
+  it("neutralizes historical switches on regular and expired accounts", async () => {
+    mocks.prisma.localAdmin.findUnique.mockResolvedValueOnce({
       allowUnsafeSubscriptionSources: true,
+      isAdmin: false,
+      expiresAt: new Date("2027-01-01T00:00:00.000Z"),
     });
+    await expect(readJson(await GET())).resolves.toEqual({
+      status: 200,
+      body: { allowUnsafeSubscriptionSources: false, canManage: false },
+    });
+
+    mocks.getCurrentAdmin.mockResolvedValueOnce({
+      ...effectiveAdmin,
+      expiresAt: new Date("2020-01-01T00:00:00.000Z"),
+    });
+    mocks.prisma.localAdmin.findUnique.mockResolvedValueOnce({
+      allowUnsafeSubscriptionSources: true,
+      isAdmin: true,
+      expiresAt: new Date("2020-01-01T00:00:00.000Z"),
+    });
+    await expect(readJson(await GET())).resolves.toEqual({
+      status: 200,
+      body: { allowUnsafeSubscriptionSources: false, canManage: false },
+    });
+  });
+
+  it("rejects saving by regular, expired, and revoked accounts", async () => {
+    mocks.getCurrentAdmin.mockResolvedValueOnce({ ...effectiveAdmin, isAdmin: false });
+    await expect(
+      readJson(await PATCH(patchRequest(JSON.stringify({ allowUnsafeSubscriptionSources: true }))))
+    ).resolves.toEqual({
+      status: 403,
+      body: { error: "Admin privilege required.", code: "FORBIDDEN" },
+    });
+
+    mocks.getCurrentAdmin.mockResolvedValueOnce({
+      ...effectiveAdmin,
+      expiresAt: new Date("2020-01-01T00:00:00.000Z"),
+    });
+    await expect(
+      readJson(await PATCH(patchRequest(JSON.stringify({ allowUnsafeSubscriptionSources: true }))))
+    ).resolves.toEqual({
+      status: 403,
+      body: { error: "Admin privilege required.", code: "FORBIDDEN" },
+    });
+
+    mocks.prisma.localAdmin.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(
+      readJson(await PATCH(patchRequest(JSON.stringify({ allowUnsafeSubscriptionSources: true }))))
+    ).resolves.toEqual({
+      status: 403,
+      body: { error: "Admin privilege required.", code: "FORBIDDEN" },
+    });
+    expect(mocks.prisma.localAdmin.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates the setting with a boolean value when current permission still holds", async () => {
+    mocks.prisma.localAdmin.updateMany.mockResolvedValueOnce({ count: 1 });
 
     await expect(
       readJson(await PATCH(patchRequest(JSON.stringify({ allowUnsafeSubscriptionSources: true }))))
     ).resolves.toEqual({
       status: 200,
-      body: { allowUnsafeSubscriptionSources: true },
+      body: { allowUnsafeSubscriptionSources: true, canManage: true },
     });
-    expect(mocks.prisma.localAdmin.update).toHaveBeenCalledWith({
-      where: { id: "admin-1" },
+    expect(mocks.prisma.localAdmin.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: "admin-1",
+        isAdmin: true,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: expect.any(Date) } }],
+      },
       data: { allowUnsafeSubscriptionSources: true },
-      select: { allowUnsafeSubscriptionSources: true },
     });
   });
 
@@ -100,7 +170,7 @@ describe("local source import settings route", () => {
         code: "VALIDATION_ERROR",
       },
     });
-    expect(mocks.prisma.localAdmin.update).not.toHaveBeenCalled();
+    expect(mocks.prisma.localAdmin.updateMany).not.toHaveBeenCalled();
   });
 
   it("rejects settings bodies above 64 KiB", async () => {
