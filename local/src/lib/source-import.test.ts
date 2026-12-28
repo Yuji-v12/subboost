@@ -526,4 +526,31 @@ describe("local source import transport", () => {
       "subscription-userinfo": "upload=2; total=4096",
     });
   });
+
+  it("uses the content URL with the configured User-Agent when only userinfoUserAgent is set", async () => {
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(true);
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(
+      response("", {
+        status: 200,
+        headers: { "Subscription-Userinfo": "upload=7; total=7000" },
+      })
+    );
+
+    await expect(
+      fetchSourceUserInfoHeadersDirect({
+        content: "https://example.com/sub",
+        userinfoUserAgent: " Custom UA ",
+      })
+    ).resolves.toMatchObject({ "subscription-userinfo": "upload=7; total=7000" });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      "https://example.com/sub",
+      expect.objectContaining({
+        method: "HEAD",
+        headers: expect.objectContaining({ "User-Agent": "Custom UA" }),
+      })
+    );
+
+    await expect(fetchSourceUserInfoHeadersDirect({ content: "https://example.com/sub" })).resolves.toBeUndefined();
+    await expect(fetchSourceUserInfoHeadersDirect({ userinfoUserAgent: "Custom UA" })).resolves.toBeUndefined();
+  });
 });

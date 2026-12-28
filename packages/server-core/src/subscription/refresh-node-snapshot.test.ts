@@ -413,7 +413,7 @@ describe("refreshNodeSnapshot", () => {
     });
   });
 
-  it("keeps the previous snapshot as fallback when content and supplemental fetches fail", async () => {
+  it("preserves the failed snapshot without adding it to aggregate when content and supplemental fetches fail", async () => {
     const fetchUrlUserInfo = vi.fn(async () => undefined);
     const result = await refreshNodeSnapshot({
       config: {
@@ -444,10 +444,55 @@ describe("refreshNodeSnapshot", () => {
       download: 222,
       total: 333,
     });
+    expect(result.subscriptionInfo).toEqual({});
+  });
+
+  it("excludes failed source snapshots from aggregate traffic and expiry while preserving them", async () => {
+    const fetchUrlNodes = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        nodes: [{ ...node, name: "source a", server: "a.example.com" }],
+        headers: { "subscription-userinfo": "upload=2048; download=4096; total=100000; expire=1900000000" },
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        nodes: [],
+        error: "network",
+      });
+
+    const result = await refreshNodeSnapshot({
+      config: {
+        sources: [
+          {
+            id: "a",
+            type: "url",
+            content: "https://a.example.com/sub",
+          },
+          {
+            id: "b",
+            type: "url",
+            content: "https://b.example.com/sub",
+            subscriptionUserInfo: { upload: 1000, download: 2000, total: 50000, expire: 1800000000 },
+          },
+        ],
+      },
+      urls: [],
+      storedNodes: [],
+      fetchUrlNodes,
+    });
+
+    expect(result.failedSourceCount).toBe(1);
     expect(result.subscriptionInfo).toMatchObject({
-      upload: 111,
-      download: 222,
-      total: 333,
+      upload: 2048,
+      download: 4096,
+      total: 100000,
+      expire: 1900000000,
+    });
+    expect(result.subscriptionInfo).not.toMatchObject({ upload: 3048, total: 150000 });
+    expect(result.savedSources[1]).toMatchObject({
+      id: "b",
+      subscriptionUserInfo: { upload: 1000, download: 2000, total: 50000, expire: 1800000000 },
     });
   });
 

@@ -261,13 +261,17 @@ export async function importSourceUrlDirect(request: SourceImportRequest, adminI
 export async function fetchSourceUserInfoHeadersDirect(source: {
   userinfoUrl?: string;
   userinfoUserAgent?: string;
+  content?: string;
 }, adminId?: string): Promise<Record<string, string> | undefined> {
-  if (!source.userinfoUrl) return undefined;
+  const userinfoUrl = source.userinfoUrl?.trim();
+  const userinfoUserAgent = source.userinfoUserAgent?.trim();
+  const targetUrl = userinfoUrl || (userinfoUserAgent ? source.content?.trim() : undefined);
+  if (!targetUrl) return undefined;
   const allowUnsafeSubscriptionSources = await getAllowUnsafeSubscriptionSources(adminId);
   const response = await fetchTextDirect(
     {
-      url: source.userinfoUrl,
-      userAgent: source.userinfoUserAgent?.trim() || SUBSCRIPTION_IMPORT_USER_AGENTS[0],
+      url: targetUrl,
+      userAgent: userinfoUserAgent || SUBSCRIPTION_IMPORT_USER_AGENTS[0],
       purpose: "userinfo",
       timeoutMs: USERINFO_TIMEOUT_MS,
       maxBytes: USERINFO_MAX_BYTES,

@@ -385,16 +385,22 @@ export async function refreshNodeSnapshot(
       (shouldFetchSupplemental || !hasContentUserInfo);
 
     let supplementalInfo: SubscriptionUserInfo | undefined;
+    let supplementalHeaders: Record<string, string> | undefined;
     if (canFetchSupplemental) {
-      const headers = await fetchSupplementalHeaders(source);
-      supplementalInfo = supplementalUserInfoFromHeaders(headers);
+      supplementalHeaders = await fetchSupplementalHeaders(source);
+      supplementalInfo = supplementalUserInfoFromHeaders(supplementalHeaders);
     }
 
-    const fallbackInfo = state.fetchedOk
-      ? state.contentUserInfo
-      : combineSourceUserInfo(state.contentUserInfo, state.previousUserInfo);
-    const finalInfo = combineSourceUserInfo(supplementalInfo, fallbackInfo);
-    setSourceSubscriptionInfo(source.id, finalInfo, { updateSnapshot: state.fetchedOk });
+    if (state.fetchedOk || supplementalHeaders) {
+      const finalInfo = combineSourceUserInfo(supplementalInfo, state.contentUserInfo);
+      setSourceSubscriptionInfo(source.id, finalInfo, { updateSnapshot: true });
+      continue;
+    }
+
+    // 内容刷新失败且没有补充头时：保留该来源上一轮快照，但不把旧快照计入本次合计/到期时间。
+    const normalizedContent = normalizeSubscriptionUserInfo(state.contentUserInfo);
+    if (hasSubscriptionUserInfo(normalizedContent)) sourceUserInfoContributions.set(source.id, normalizedContent);
+    else sourceUserInfoContributions.delete(source.id);
   }
 
   const aggregateUserInfo: SubscriptionUserInfo = {};
