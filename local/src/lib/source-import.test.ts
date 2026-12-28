@@ -2,13 +2,24 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchSourceUserInfoHeadersDirect, importSourceUrlDirect } from "./source-import";
 
 const mocks = vi.hoisted(() => ({
+  getAllowUnsafeSubscriptionSources: vi.fn(),
   lookup: vi.fn(),
   importSubscriptionFromUrl: vi.fn(),
+  requestPinnedText: vi.fn(),
 }));
 
 vi.mock("node:dns/promises", () => ({
   lookup: mocks.lookup,
 }));
+
+vi.mock("@local/lib/source-import-settings", () => ({
+  getAllowUnsafeSubscriptionSources: mocks.getAllowUnsafeSubscriptionSources,
+}));
+
+vi.mock("./pinned-http", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./pinned-http")>();
+  return { ...actual, requestPinnedText: mocks.requestPinnedText };
+});
 
 vi.mock("@subboost/server-core/subscription", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@subboost/server-core/subscription")>();
@@ -59,7 +70,9 @@ async function runTransport(url: string, overrides: Record<string, unknown> = {}
 describe("local source import transport", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.lookup.mockResolvedValue([{ address: "93.184.216.34" }]);
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(false);
+    mocks.lookup.mockRejectedValue(new Error("dns unavailable"));
+    mocks.requestPinnedText.mockResolvedValue({ status: 200, headers: {}, content: "ss://node" });
     globalThis.fetch = vi.fn();
   });
 
@@ -108,12 +121,43 @@ describe("local source import transport", () => {
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
+  it("allows all local and reserved address sources when the high-risk setting is enabled", async () => {
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(true);
+    const allowedUrls = [
+      "http://localhost:8080/sub",
+      "http://127.0.0.1/sub",
+      "http://[::1]/sub",
+      "http://router.local/sub",
+      "http://10.1.2.3/sub",
+      "http://169.254.169.254/latest/meta-data",
+      "http://100.64.0.1/sub",
+      "http://192.0.2.1/sub",
+      "http://198.18.0.1/sub",
+      "http://224.0.0.1/sub",
+      "http://[fc00::1]/sub",
+      "http://[fe80::1]/sub",
+      "http://[::ffff:192.168.0.1]/sub",
+    ];
+
+    for (const url of allowedUrls) {
+      vi.mocked(globalThis.fetch).mockResolvedValueOnce(response("ss://node", { status: 200 }));
+      await expect(runTransport(url)).resolves.toMatchObject({ ok: true, content: "ss://node" });
+    }
+    expect(mocks.lookup).not.toHaveBeenCalled();
+  });
+
+  it("keeps URL scheme and embedded-credential checks enabled for high-risk sources", async () => {
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(true);
+    await expect(runTransport("ftp://127.0.0.1/sub")).resolves.toMatchObject({ ok: false });
+    await expect(runTransport("http://user:pass@127.0.0.1/sub")).resolves.toMatchObject({ ok: false });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
   it("rechecks fake-ip DNS answers with DoH before fetching the subscription", async () => {
     mocks.lookup.mockResolvedValueOnce([{ address: "198.18.3.6" }]);
     vi.mocked(globalThis.fetch)
       .mockResolvedValueOnce(dnsResponse(["93.184.216.34"]))
-      .mockResolvedValueOnce(dnsResponse([]))
-      .mockResolvedValueOnce(response("ss://node", { status: 200 }));
+      .mockResolvedValueOnce(dnsResponse([]));
 
     await expect(runTransport("https://api.dler.io/sub")).resolves.toMatchObject({
       ok: true,
@@ -131,11 +175,115 @@ describe("local source import transport", () => {
         body: expect.any(ArrayBuffer),
       })
     );
-    expect(globalThis.fetch).toHaveBeenNthCalledWith(
-      3,
-      "https://api.dler.io/sub",
-      expect.objectContaining({ method: "GET", redirect: "manual" })
-    );
+    expect(mocks.requestPinnedText).toHaveBeenCalledWith(expect.objectContaining({
+      url: "https://api.dler.io/sub",
+      addresses: ["93.184.216.34"],
+      method: "GET",
+    }));
+  });
+
+  it("pins ordinary successful DNS validation results into the connection", async () => {
+    mocks.lookup.mockResolvedValueOnce([{ address: "93.184.216.34" }]);
+
+    await expect(runTransport("https://example.com/sub")).resolves.toMatchObject({
+      ok: true,
+      content: "ss://node",
+    });
+
+    expect(mocks.requestPinnedText).toHaveBeenCalledWith(expect.objectContaining({
+      url: "https://example.com/sub",
+      addresses: ["93.184.216.34"],
+      maxBytes: 1024,
+    }));
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  describe.each([
+    { name: "dual-stack", addresses: ["198.18.0.7", "2001:2::7"] },
+    { name: "IPv6-only", addresses: ["2001:2::7"] },
+  ])("$name fake-ip DNS", ({ addresses }) => {
+    it("rechecks and pins only the public DoH result", async () => {
+      mocks.lookup.mockResolvedValueOnce(addresses.map((address) => ({ address })));
+      vi.mocked(globalThis.fetch)
+        .mockResolvedValueOnce(dnsResponse(["1.1.1.1"]))
+        .mockResolvedValueOnce(dnsResponse([]));
+
+      await expect(runTransport("https://local.subboost.test/sub")).resolves.toMatchObject({ ok: true });
+      expect(mocks.requestPinnedText).toHaveBeenCalledWith(expect.objectContaining({ addresses: ["1.1.1.1"] }));
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("blocks unsafe and empty DoH results", async () => {
+      mocks.lookup.mockResolvedValue(addresses.map((address) => ({ address })));
+      vi.mocked(globalThis.fetch)
+        .mockResolvedValueOnce(dnsResponse(["10.0.0.2"]))
+        .mockResolvedValueOnce(dnsResponse([]));
+      await expect(runTransport("https://local.subboost.test/sub")).resolves.toMatchObject({ ok: false });
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+      expect(mocks.requestPinnedText).not.toHaveBeenCalled();
+
+      vi.mocked(globalThis.fetch).mockImplementation(async () => dnsResponse([]));
+      await expect(runTransport("https://local.subboost.test/sub")).resolves.toMatchObject({ ok: false });
+      expect(mocks.requestPinnedText).not.toHaveBeenCalled();
+    });
+  });
+
+  it("does not recheck fake-ip mixed with private IPv6", async () => {
+    mocks.lookup.mockResolvedValueOnce([{ address: "2001:2::7" }, { address: "fd00::1" }]);
+    await expect(runTransport("https://local.subboost.test/sub")).resolves.toMatchObject({
+      ok: false, errorInfo: { category: "security" },
+    });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(mocks.requestPinnedText).not.toHaveBeenCalled();
+  });
+
+  it("revalidates each redirect and rejects unsafe or unresolved targets", async () => {
+    mocks.lookup
+      .mockResolvedValueOnce([{ address: "93.184.216.34" }])
+      .mockResolvedValueOnce([{ address: "1.1.1.1" }]);
+    mocks.requestPinnedText
+      .mockResolvedValueOnce({
+        status: 302,
+        headers: { location: "https://cdn.example.net/sub" },
+        content: "",
+      })
+      .mockResolvedValueOnce({ status: 200, headers: {}, content: "ss://node" });
+
+    await expect(runTransport("https://example.com/sub")).resolves.toMatchObject({
+      ok: true,
+      content: "ss://node",
+    });
+
+    expect(mocks.requestPinnedText).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      url: "https://example.com/sub",
+      addresses: ["93.184.216.34"],
+    }));
+    expect(mocks.requestPinnedText).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      url: "https://cdn.example.net/sub",
+      addresses: ["1.1.1.1"],
+    }));
+
+    const previouslyValidatedAddress = mocks.requestPinnedText.mock.calls[0][0].addresses[0];
+    mocks.lookup.mockResolvedValueOnce([{ address: previouslyValidatedAddress }]);
+    mocks.requestPinnedText.mockResolvedValueOnce({
+      status: 302, headers: { location: "http://127.0.0.1/private" }, content: "",
+    });
+    await expect(runTransport("https://local.subboost.test/sub")).resolves.toMatchObject({
+      ok: false, errorInfo: { category: "security" },
+    });
+    expect(mocks.requestPinnedText).toHaveBeenCalledTimes(3);
+
+    mocks.lookup
+      .mockResolvedValueOnce([{ address: previouslyValidatedAddress }])
+      .mockRejectedValueOnce(new Error("dns down"));
+    mocks.requestPinnedText.mockResolvedValueOnce({
+      status: 302, headers: { location: "https://next.local.subboost.test/sub" }, content: "",
+    });
+    await expect(runTransport("https://local.subboost.test/sub")).resolves.toMatchObject({
+      ok: false, errorInfo: { category: "network" },
+    });
+    expect(mocks.requestPinnedText).toHaveBeenCalledTimes(4);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
   it("keeps blocking fake-ip DNS answers when DoH confirms an unsafe target", async () => {
@@ -149,6 +297,21 @@ describe("local source import transport", () => {
       publicReason: "禁止访问本机或内网地址",
     });
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets the explicit high-risk setting bypass fake-ip DNS blocking", async () => {
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(true);
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(response("ss://node", { status: 200 }));
+
+    await expect(runTransport("https://fake-ip-private.example/sub")).resolves.toMatchObject({
+      ok: true,
+      content: "ss://node",
+    });
+    expect(mocks.lookup).not.toHaveBeenCalled();
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      "https://fake-ip-private.example/sub",
+      expect.objectContaining({ method: "GET", redirect: "manual" })
+    );
   });
 
   it("rejects additional private IPv4 and IPv6 address ranges", async () => {
@@ -171,6 +334,7 @@ describe("local source import transport", () => {
       "http://[febf::1]/sub",
       "http://[ff00::1]/sub",
       "http://[2001:db8::1]/sub",
+      "http://[2001:2::7]/sub",
       "http://[::ffff:192.168.0.1]/sub",
     ];
 
@@ -183,17 +347,20 @@ describe("local source import transport", () => {
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
-  it("allows fetch attempts when DNS lookup fails without private records", async () => {
-    mocks.lookup.mockRejectedValueOnce(new Error("dns down"));
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(response("ss://node", { status: 200 }));
+  it.each(["failure", "empty", "invalid"])("stops safe-mode requests when DNS returns %s", async (result) => {
+    if (result === "empty") mocks.lookup.mockResolvedValueOnce([]);
+    else if (result === "invalid") mocks.lookup.mockResolvedValueOnce([{ address: "not-an-ip" }]);
+    else mocks.lookup.mockRejectedValueOnce(new Error("dns down"));
 
-    await expect(runTransport("https://example.com/sub")).resolves.toMatchObject({
-      ok: true,
-      content: "ss://node",
+    await expect(runTransport("https://local.subboost.test/sub")).resolves.toMatchObject({
+      ok: false, errorInfo: { category: "network" },
     });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(mocks.requestPinnedText).not.toHaveBeenCalled();
   });
 
   it("follows redirects and returns text plus normalized headers", async () => {
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(true);
     vi.mocked(globalThis.fetch)
       .mockResolvedValueOnce(
         response("", {
@@ -233,6 +400,7 @@ describe("local source import transport", () => {
   });
 
   it("reports HTTP failures and oversized responses with public reasons", async () => {
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(true);
     vi.mocked(globalThis.fetch).mockResolvedValueOnce(response("bad", { status: 503 }));
 
     await expect(runTransport("https://example.com/sub")).resolves.toMatchObject({
@@ -274,7 +442,10 @@ describe("local source import transport", () => {
   });
 
   it("handles redirect loops, missing locations, and thrown fetch errors", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(response("", { status: 302, headers: { location: "/next" } }));
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(true);
+    vi.mocked(globalThis.fetch).mockImplementation(async () => (
+      response("", { status: 302, headers: { location: "/next" } })
+    ));
     await expect(runTransport("https://example.com/loop")).resolves.toMatchObject({
       ok: false,
       publicReason: "HTTP 310",
@@ -295,15 +466,23 @@ describe("local source import transport", () => {
       error: "network down",
       publicReason: "network down",
     });
+  });
 
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(response("", { status: 302, headers: { location: "http://127.0.0.1/private" } }));
+  it("applies the enabled high-risk setting to redirect targets", async () => {
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(true);
+    vi.mocked(globalThis.fetch)
+      .mockResolvedValueOnce(response("", { status: 302, headers: { location: "http://127.0.0.1/sub" } }))
+      .mockResolvedValueOnce(response("ss://node", { status: 200 }));
+
     await expect(runTransport("https://example.com/private-redirect")).resolves.toMatchObject({
-      ok: false,
-      publicReason: "禁止访问本机或内网地址",
+      ok: true,
+      content: "ss://node",
     });
+    expect(mocks.getAllowUnsafeSubscriptionSources).toHaveBeenCalledTimes(1);
   });
 
   it("returns userinfo headers with HEAD and skips when no userinfo URL is configured", async () => {
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(true);
     await expect(fetchSourceUserInfoHeadersDirect({})).resolves.toBeUndefined();
 
     vi.mocked(globalThis.fetch).mockResolvedValueOnce(
@@ -338,5 +517,13 @@ describe("local source import transport", () => {
         headers: expect.objectContaining({ "User-Agent": expect.any(String) }),
       })
     );
+
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(true);
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(
+      response("", { status: 200, headers: { "Subscription-Userinfo": "upload=2; total=4096" } })
+    );
+    await expect(fetchSourceUserInfoHeadersDirect({ userinfoUrl: "http://127.0.0.1/userinfo" })).resolves.toMatchObject({
+      "subscription-userinfo": "upload=2; total=4096",
+    });
   });
 });

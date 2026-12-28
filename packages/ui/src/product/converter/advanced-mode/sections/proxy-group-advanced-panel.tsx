@@ -4,7 +4,9 @@ import * as React from "react";
 import { Plus, X } from "lucide-react";
 import { Badge } from "@subboost/ui/components/ui/badge";
 import { Button } from "@subboost/ui/components/ui/button";
+import { ChoiceChip, ChoiceGroup } from "@subboost/ui/components/ui/choice-group";
 import { confirmDialog } from "@subboost/ui/components/ui/confirm-dialog";
+import { FormField } from "@subboost/ui/components/ui/form-field";
 import { Input } from "@subboost/ui/components/ui/input";
 import { toast } from "@subboost/ui/components/ui/toaster";
 import { cn } from "@subboost/ui/lib/utils";
@@ -12,6 +14,7 @@ import { PROXY_GROUP_MODULES, generateProxyGroups } from "@subboost/core/generat
 import { resolveProxyGroupModuleName } from "@subboost/core/proxy-group-name";
 import { REGION_PRESETS } from "@subboost/core/proxy-group-advanced";
 import { getProxyGroupMemberKey } from "@subboost/core/proxy-group-targets";
+import { resolveNodeNameFilter } from "@subboost/core/subscription/node-name-filter";
 import { getNodeSourceIds } from "@subboost/core/subscription/node-source-state";
 import { isSubscriptionInfoNodeName } from "@subboost/core/subscription/info-node-name";
 import type {
@@ -29,6 +32,7 @@ import {
   insertMemberAfterProtected,
   isNodeMember,
   isProxyGroupMember,
+  mergeVisibleMemberOrder,
   normalizeList,
   withMember,
   withoutMember,
@@ -108,7 +112,7 @@ export function toggleValue<T extends string>(list: readonly T[] | undefined, va
 }
 function DragHandle() {
   return (
-    <span className="grid grid-cols-2 gap-0.5 text-white/35">
+    <span className="grid grid-cols-2 gap-0.5 text-fg-35">
       {Array.from({ length: 6 }).map((_, index) => (
         <span key={index} className="h-0.5 w-0.5 rounded-full bg-current" />
       ))}
@@ -116,7 +120,7 @@ function DragHandle() {
   );
 }
 
-const ADVANCED_PANEL_TITLE_CLASS = "mb-2 block text-[11px] font-medium text-white/50";
+const ADVANCED_PANEL_TITLE_CLASS = "mb-2 block text-[11px] font-medium text-fg-50";
 const ADVANCED_PANEL_TITLE_ROW_CLASS = "mb-2 flex min-h-5 items-center gap-2";
 
 export function ProxyGroupAdvancedPanel({
@@ -134,6 +138,7 @@ export function ProxyGroupAdvancedPanel({
 }) {
   const {
     nodes,
+    nodeNameFilter,
     sources,
     enabledProxyGroups,
     customProxyGroups,
@@ -146,6 +151,32 @@ export function ProxyGroupAdvancedPanel({
     ruleProviderBaseUrl,
   } = useConfigStore();
   const [draggingKey, setDraggingKey] = React.useState<string | null>(null);
+  const effectiveNodes = React.useMemo(
+    () => resolveNodeNameFilter(nodes, nodeNameFilter).effectiveNodes,
+    [nodeNameFilter, nodes],
+  );
+  const effectiveNodeNameSet = React.useMemo(
+    () => new Set(effectiveNodes.map((node) => node.name)),
+    [effectiveNodes],
+  );
+  const filteredNodeMemberKeys = React.useMemo(
+    () =>
+      new Set(
+        nodes
+          .filter((node) => !effectiveNodeNameSet.has(node.name))
+          .map((node) => getProxyGroupMemberKey({ kind: "node", name: node.name })),
+      ),
+    [effectiveNodeNameSet, nodes],
+  );
+  const preserveFilteredMemberOrder = React.useCallback(
+    (nextVisibleOrder: readonly ProxyGroupMemberRef[]) =>
+      mergeVisibleMemberOrder(
+        advanced.memberOrder,
+        nextVisibleOrder,
+        filteredNodeMemberKeys,
+      ),
+    [advanced.memberOrder, filteredNodeMemberKeys],
+  );
   const activeCustomProxyGroups = React.useMemo(
     () => customProxyGroups.filter((group) => group.enabled !== false),
     [customProxyGroups],
@@ -162,8 +193,8 @@ export function ProxyGroupAdvancedPanel({
   }, [customProxyGroups, target.id, target.kind]);
 
   const activeNodes = React.useMemo(
-    () => nodes.filter((node) => !isSubscriptionInfoNodeName(node.name)),
-    [nodes],
+    () => effectiveNodes.filter((node) => !isSubscriptionInfoNodeName(node.name)),
+    [effectiveNodes],
   );
   const moduleNames = React.useMemo(
     () =>
@@ -178,7 +209,7 @@ export function ProxyGroupAdvancedPanel({
 
   const generatedProxyGroups = React.useMemo(() => {
     return generateProxyGroups({
-      nodes,
+      nodes: effectiveNodes,
       enabledModules: previewEnabledProxyGroups,
       ruleProviderBaseUrl,
       testUrl,
@@ -190,7 +221,7 @@ export function ProxyGroupAdvancedPanel({
       proxyGroupNameOverrides,
     });
   }, [
-    nodes,
+    effectiveNodes,
     previewEnabledProxyGroups,
     ruleProviderBaseUrl,
     testUrl,
@@ -202,9 +233,9 @@ export function ProxyGroupAdvancedPanel({
     proxyGroupNameOverrides,
   ]);
   const generatedProxyNames = React.useMemo(() => {
-    if (nodes.length === 0) return [];
+    if (effectiveNodes.length === 0) return [];
     return generatedProxyGroups.find((group) => group.name === target.name)?.proxies ?? [];
-  }, [generatedProxyGroups, nodes.length, target.name]);
+  }, [effectiveNodes.length, generatedProxyGroups, target.name]);
 
   const candidateMembers = React.useMemo(() => {
     const rawNames = [
@@ -307,9 +338,9 @@ export function ProxyGroupAdvancedPanel({
       const next = [...current];
       const [item] = next.splice(from, 1);
       next.splice(to, 0, item);
-      onChange({ memberOrder: next });
+      onChange({ memberOrder: preserveFilteredMemberOrder(next) });
     },
-    [includedMembers, onChange],
+    [includedMembers, onChange, preserveFilteredMemberOrder],
   );
 
   const sourceIds = normalizeList(advanced.sourceIds);
@@ -336,21 +367,37 @@ export function ProxyGroupAdvancedPanel({
       onChange({
         extraMembers: withMember(extraRefs, member.ref),
         excludedMembers: withoutMember(excludedRefs, member.key),
-        memberOrder: insertMemberAfterProtected(includedMembers, member.ref),
+        memberOrder: preserveFilteredMemberOrder(
+          insertMemberAfterProtected(includedMembers, member.ref),
+        ),
       });
     },
-    [excludedRefs, extraRefs, includedMembers, onChange],
+    [
+      excludedRefs,
+      extraRefs,
+      includedMembers,
+      onChange,
+      preserveFilteredMemberOrder,
+    ],
   );
 
   const addAllNodes = React.useCallback(() => {
-    onChange(
-      buildAddAllMembersPatch({
-        advanced,
-        currentMembers: includedMembers,
-        membersToAdd: excludedNodeMembers,
-      }),
-    );
-  }, [advanced, excludedNodeMembers, includedMembers, onChange]);
+    const patch = buildAddAllMembersPatch({
+      advanced,
+      currentMembers: includedMembers,
+      membersToAdd: excludedNodeMembers,
+    });
+    onChange({
+      ...patch,
+      memberOrder: preserveFilteredMemberOrder(patch.memberOrder ?? []),
+    });
+  }, [
+    advanced,
+    excludedNodeMembers,
+    includedMembers,
+    onChange,
+    preserveFilteredMemberOrder,
+  ]);
 
   const removeAllNodes = React.useCallback(() => {
     onChange(
@@ -363,13 +410,15 @@ export function ProxyGroupAdvancedPanel({
 
   const addAllProxyGroups = React.useCallback(() => {
     if (addableProxyGroupMembers.length > 0) {
-      onChange(
-        buildAddAllMembersPatch({
-          advanced,
-          currentMembers: includedMembers,
-          membersToAdd: addableProxyGroupMembers,
-        }),
-      );
+      const patch = buildAddAllMembersPatch({
+        advanced,
+        currentMembers: includedMembers,
+        membersToAdd: addableProxyGroupMembers,
+      });
+      onChange({
+        ...patch,
+        memberOrder: preserveFilteredMemberOrder(patch.memberOrder ?? []),
+      });
     }
     const skippedCount =
       excludedProxyGroupMembers.length - addableProxyGroupMembers.length;
@@ -385,6 +434,7 @@ export function ProxyGroupAdvancedPanel({
     excludedProxyGroupMembers.length,
     includedMembers,
     onChange,
+    preserveFilteredMemberOrder,
   ]);
 
   const removeAllProxyGroups = React.useCallback(() => {
@@ -408,16 +458,16 @@ export function ProxyGroupAdvancedPanel({
   }, [onChange]);
 
   return (
-    <div className="border-t border-white/10">
+    <div className="border-t border-ink/10">
       <div className="grid gap-0 md:grid-cols-[1fr_1fr_1fr]">
         <div className="p-3">
           <div className={ADVANCED_PANEL_TITLE_CLASS}>导入源</div>
           <div className="max-h-52 space-y-1.5 overflow-y-auto pr-1 custom-scrollbar">
             {sourceOptions.length === 0 ? (
-              <div className="text-[11px] text-white/35">暂无可匹配的导入源</div>
+              <div className="text-[11px] text-fg-35">暂无可匹配的导入源</div>
             ) : (
               sourceOptions.map((source) => (
-                <label key={source.id} className="flex min-w-0 items-center gap-2 text-[11px] text-white/65">
+                <label key={source.id} className="flex min-w-0 items-center gap-2 text-[11px] text-fg-65">
                   <input
                     type="checkbox"
                     checked={sourceIds.includes(source.id)}
@@ -429,57 +479,56 @@ export function ProxyGroupAdvancedPanel({
               ))
             )}
           </div>
-          <div className="mt-1 text-[10px] text-white/35">不选择表示匹配所有导入源</div>
+          <div className="mt-1 text-[10px] text-fg-35">不选择表示匹配所有导入源</div>
         </div>
 
-        <div className="relative p-3 before:absolute before:bottom-3 before:left-0 before:top-3 before:w-px before:bg-white/10">
+        <div className="relative p-3 before:absolute before:bottom-3 before:left-0 before:top-3 before:w-px before:bg-ink/10">
           <div className={ADVANCED_PANEL_TITLE_CLASS}>地区</div>
-          <div className="flex flex-wrap gap-1.5">
+          <ChoiceGroup label="地区筛选" className="gap-1.5">
             {REGION_PRESETS.map((region) => {
               const active = regions.includes(region.id);
               return (
-                <button
+                <ChoiceChip
                   key={region.id}
-                  type="button"
+                  label={`${region.emoji} ${region.label}`}
+                  selected={active}
                   onClick={() => onChange({ regions: toggleValue(regions, region.id as NodeRegion) })}
                   className={cn(
-                    "rounded border px-2 py-1 text-[10px] transition-colors",
-                    active
-                      ? "border-indigo-400/40 bg-indigo-500/20 text-indigo-100"
-                      : "border-white/10 bg-white/5 text-white/55 hover:bg-white/10",
+                    "min-h-0 rounded px-2 py-1 text-[10px]",
+                    active && "border-indigo-400/40 bg-indigo-500/20 text-indigo-100",
                   )}
-                >
-                  {region.emoji} {region.label}
-                </button>
+                />
               );
             })}
-          </div>
-          <div className="mt-1 text-[10px] text-white/35">不选择表示匹配所有地区</div>
+          </ChoiceGroup>
+          <div className="mt-1 text-[10px] text-fg-35">不选择表示匹配所有地区</div>
         </div>
 
-        <div className="relative space-y-3 p-3 before:absolute before:bottom-3 before:left-0 before:top-3 before:w-px before:bg-white/10">
-          <label className="block">
-            <span className={ADVANCED_PANEL_TITLE_CLASS}>包含正则（可选）</span>
+        <div className="relative space-y-3 p-3 before:absolute before:bottom-3 before:left-0 before:top-3 before:w-px before:bg-ink/10">
+          <FormField
+            label={<span className="text-[11px] font-medium text-fg-50">包含正则（可选）</span>}
+          >
             <Input
               value={advanced.includeRegex ?? ""}
               onChange={(event) => onChange({ includeRegex: event.target.value })}
               placeholder="例如: IEPL|专线|家宽"
-              className="h-8 border-white/10 bg-white/5 text-xs"
+              className="h-8 border-ink/10 bg-ink/5 text-xs"
             />
-          </label>
-          <label className="block">
-            <span className={ADVANCED_PANEL_TITLE_CLASS}>排除正则（可选）</span>
+          </FormField>
+          <FormField
+            label={<span className="text-[11px] font-medium text-fg-50">排除正则（可选）</span>}
+          >
             <Input
               value={advanced.excludeRegex ?? ""}
               onChange={(event) => onChange({ excludeRegex: event.target.value })}
               placeholder="例如: 测试|过期"
-              className="h-8 border-white/10 bg-white/5 text-xs"
+              className="h-8 border-ink/10 bg-ink/5 text-xs"
             />
-          </label>
+          </FormField>
         </div>
       </div>
 
-      <div className="mx-3 h-px bg-white/10" />
+      <div className="mx-3 h-px bg-ink/10" />
 
       <div className="p-3">
         <ProxyGroupMemberSectionHeader
@@ -494,14 +543,15 @@ export function ProxyGroupAdvancedPanel({
           restoreDisabled={!hasMemberOverrides}
         />
         {includedMembers.length === 0 ? (
-          <div className="rounded border border-white/10 bg-white/[0.03] px-3 py-3 text-[11px] text-white/35">
+          <div className="rounded border border-ink/10 bg-ink/[0.03] px-3 py-3 text-[11px] text-fg-35">
             暂无已启用成员
           </div>
         ) : (
-          <div className="max-h-52 space-y-1 overflow-y-auto pr-1 custom-scrollbar">
+          <div role="list" className="max-h-52 space-y-1 overflow-y-auto pr-1 custom-scrollbar">
             {includedMembers.map((member) => (
               <div
                 key={member.key}
+                role="listitem"
                 draggable
                 onDragStart={() => setDraggingKey(member.key)}
                 onDragOver={(event) => event.preventDefault()}
@@ -511,7 +561,7 @@ export function ProxyGroupAdvancedPanel({
                 }}
                 onDragEnd={() => setDraggingKey(null)}
                 className={cn(
-                  "grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 rounded border border-white/10 bg-white/[0.04] px-2 py-1.5 text-xs",
+                  "grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 rounded border border-ink/10 bg-ink/[0.04] px-2 py-1.5 text-xs",
                   draggingKey === member.key && "opacity-50",
                 )}
               >
@@ -519,16 +569,16 @@ export function ProxyGroupAdvancedPanel({
                   <DragHandle />
                 </span>
                 <div className="min-w-0">
-                  <div className="truncate text-white/75" title={memberLabel(member)}>
+                  <div className="truncate text-fg-75" title={memberLabel(member)}>
                     {memberLabel(member)}
                   </div>
-                  <div className="text-[10px] text-white/35">{memberKindLabel(member)}</div>
+                  <div className="text-[10px] text-fg-35">{memberKindLabel(member)}</div>
                 </div>
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
-                  className="h-7 px-2 text-white/35 hover:text-red-300"
+                  className="h-7 px-2 text-fg-35 hover:text-red-300"
                   title="排除"
                   onClick={() => disableMember(member)}
                 >
@@ -550,21 +600,23 @@ export function ProxyGroupAdvancedPanel({
             proxyGroupActionDisabled={excludedProxyGroupMembers.length === 0}
           />
           {excludedMembers.length === 0 ? (
-            <div className="text-[11px] text-white/35">暂无未启用成员</div>
+            <div className="text-[11px] text-fg-35">暂无未启用成员</div>
           ) : (
             <div className="max-h-52 overflow-y-auto pr-1 custom-scrollbar flex flex-wrap gap-1.5">
               {excludedMembers.map((member) => {
                 return (
-                  <button
+                  <Button
                     key={member.key}
                     type="button"
-                    className="inline-flex max-w-full items-center gap-1 rounded border border-white/10 bg-white/5 px-2 py-1 text-[10px] text-white/55 transition-colors hover:border-emerald-400/30 hover:bg-emerald-500/10 hover:text-emerald-100"
+                    variant="outline"
+                    size="sm"
+                    className="h-auto max-w-full gap-1 rounded px-2 py-1 text-[10px] text-fg-55 hover:border-emerald-400/30 hover:bg-emerald-500/10 hover:text-emerald-100"
                     title={memberLabel(member)}
                     onClick={() => enableMember(member)}
                   >
                     <Plus className="h-3 w-3" />
                     <span className="truncate">{memberLabel(member)}</span>
-                  </button>
+                  </Button>
                 );
               })}
             </div>
@@ -572,18 +624,18 @@ export function ProxyGroupAdvancedPanel({
         </div>
       </div>
 
-      <div className="mx-3 h-px bg-white/10" />
+      <div className="mx-3 h-px bg-ink/10" />
 
       <div className="p-3">
         <div className={ADVANCED_PANEL_TITLE_ROW_CLASS}>
-          <div className="text-[11px] font-medium text-white/50">分流规则</div>
-          <Badge variant="outline" className="ml-auto border-white/10 bg-white/5 text-[10px] text-white/45">
+          <div className="text-[11px] font-medium text-fg-50">分流规则</div>
+          <Badge variant="outline" className="ml-auto border-ink/10 bg-ink/5 text-[10px] text-fg-45">
             {rulesCount} 条
           </Badge>
         </div>
         {rulesContent}
         {rulesCount === 0 && (
-          <div className="rounded border border-white/10 bg-white/[0.03] px-3 py-3 text-center text-[11px] text-white/35">
+          <div className="rounded border border-ink/10 bg-ink/[0.03] px-3 py-3 text-center text-[11px] text-fg-35">
             还没有分流规则
           </div>
         )}

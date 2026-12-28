@@ -10,10 +10,14 @@ const mocks = vi.hoisted(() => ({
   decryptJsonObject: vi.fn(),
   encryptJson: vi.fn(),
   prisma: {
+    localAdmin: {
+      findUnique: vi.fn(),
+    },
     localTemplate: {
       findMany: vi.fn(),
       findFirst: vi.fn(),
       create: vi.fn(),
+      count: vi.fn(),
       delete: vi.fn(),
     },
   },
@@ -76,6 +80,15 @@ describe("local template service", () => {
     mocks.decryptJsonObject.mockReturnValue({ enabledProxyGroups: ["auto"], ruleOrder: ["MATCH"] });
     mocks.encryptJson.mockReturnValue("encrypted-new");
     mocks.validateSubBoostTemplateConfig.mockReturnValue({ ok: true, config: { rules: [] } });
+    mocks.prisma.localAdmin.findUnique.mockResolvedValue({
+      isAdmin: true,
+      maxSubscriptions: 9999,
+      maxNodesPerSubscription: 10000,
+      maxCustomTemplates: 9999,
+      maxImportSourcesPerType: 9999,
+      expiresAt: null,
+    });
+    mocks.prisma.localTemplate.count.mockResolvedValue(0);
   });
 
   it("lists built-in templates and owner templates", async () => {

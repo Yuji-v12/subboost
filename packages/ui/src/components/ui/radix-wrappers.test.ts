@@ -1,10 +1,10 @@
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "./accordion";
 import { Avatar, AvatarFallback, AvatarImage } from "./avatar";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -42,21 +42,11 @@ vi.mock("@radix-ui/react-dialog", async () => {
 });
 
 describe("Radix UI wrappers", () => {
-  it("renders accordion, avatar, dialog, switch, and tabs wrappers with merged classes", () => {
+  it("renders avatar, dialog, switch, and tabs wrappers with merged classes", () => {
     const html = renderToStaticMarkup(
       React.createElement(
         "div",
         null,
-        React.createElement(
-          Accordion,
-          { type: "single", collapsible: true, defaultValue: "item-1" },
-          React.createElement(
-            AccordionItem,
-            { value: "item-1", className: "item-extra" },
-            React.createElement(AccordionTrigger, { className: "trigger-extra" }, "Question"),
-            React.createElement(AccordionContent, { className: "content-extra" }, "Answer")
-          )
-        ),
         React.createElement(
           Avatar,
           { className: "avatar-extra" },
@@ -72,6 +62,7 @@ describe("Radix UI wrappers", () => {
             { className: "dialog-extra" },
             React.createElement(DialogHeader, { className: "header-extra" }, React.createElement(DialogTitle, null, "Title")),
             React.createElement(DialogDescription, null, "Description"),
+            React.createElement(DialogBody, { className: "body-extra" }, "Body"),
             React.createElement(DialogFooter, { className: "footer-extra" }, "Footer")
           )
         ),
@@ -85,16 +76,15 @@ describe("Radix UI wrappers", () => {
       )
     );
 
-    expect(html).toContain("Question");
-    expect(html).toContain("Answer");
-    expect(html).toContain("item-extra");
-    expect(html).toContain("trigger-extra");
-    expect(html).toContain("content-extra");
     expect(html).toContain("avatar-extra");
     expect(html).toContain("fallback-extra");
     expect(html).toContain("dialog-extra");
+    expect(html).toContain("关闭");
     expect(html).toContain("header-extra");
     expect(html).toContain("footer-extra");
+    // The body scrolls on short screens; header and footer keep their height.
+    expect(html).toMatch(/class="[^"]*overflow-y-auto[^"]*body-extra"/);
+    expect(html).toMatch(/class="flex shrink-0[^"]*header-extra"/);
     expect(html).toContain("switch-extra");
     expect(html).toContain("tabs-list-extra");
     expect(html).toContain("tabs-content-extra");

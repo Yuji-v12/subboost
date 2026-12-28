@@ -3,10 +3,15 @@ import {
   createCustomRuleId,
   ensureCustomRuleId,
 } from "@subboost/core/rules/custom-rule-utils";
-import { normalizePersistedRuleOrder } from "@subboost/core/generator/rules";
+import { buildGeneratedRuleEntries, hasFullRuleOrderKeys, normalizePersistedRuleOrder } from "@subboost/core/generator/rules";
 import { normalizeProxyGroupAdvancedConfig } from "@subboost/core/proxy-group-advanced";
 import type { ConfigActions } from "../definitions";
 import type { GetState, SetAndGenerateConfig, SetState } from "../store-types";
+import { getGeneratedPolicyTargetContext } from "../generated-policy-targets";
+import {
+  compactBuiltinRuleEdits,
+  ruleTargetMatchesContainer,
+} from "./proxy-group-rule-set-helpers";
 
 type CustomActions = Pick<
   ConfigActions,
@@ -30,6 +35,7 @@ type NormalizeRuleOrderState = {
   experimentalCnUseCnRuleSet: boolean;
   cnIpNoResolve: boolean;
   ruleOrder: string[];
+  generatedYaml?: string;
 };
 
 function normalizeRuleOrderForState(state: NormalizeRuleOrderState): string[] {
@@ -43,6 +49,7 @@ function normalizeRuleOrderForState(state: NormalizeRuleOrderState): string[] {
     experimentalCnUseCnRuleSet: state.experimentalCnUseCnRuleSet,
     cnIpNoResolve: state.cnIpNoResolve,
     ruleOrder: state.ruleOrder,
+    ...getGeneratedPolicyTargetContext(state.generatedYaml),
   });
 }
 
@@ -125,10 +132,29 @@ export function createCustomActions(
       });
     },
 
-    setRuleOrder: (order: string[]) => {
-      setAndGenerateConfig((state) => ({
-        ruleOrder: normalizeRuleOrderForState({ ...state, ruleOrder: order }),
-      }));
+    setRuleOrder: (order: string[], allRulesMode?: boolean) => {
+      setAndGenerateConfig((state) => {
+        if (!order.length) return { ruleOrder: [] };
+        const active = new Set(buildGeneratedRuleEntries({
+          enabledModules: state.enabledProxyGroups, customProxyGroups: state.customProxyGroups,
+          customRules: state.customRules, customRuleSets: state.customRuleSets,
+          builtinRuleEdits: state.builtinRuleEdits, proxyGroupNameOverrides: state.proxyGroupNameOverrides,
+          experimentalCnUseCnRuleSet: state.experimentalCnUseCnRuleSet, cnIpNoResolve: state.cnIpNoResolve,
+          ruleProviderBaseUrl: state.ruleProviderBaseUrl,
+          ...getGeneratedPolicyTargetContext(state.generatedYaml),
+        }).map((entry) => entry.key));
+        const wanted = new Set(order);
+        const fullOrder = allRulesMode ?? (hasFullRuleOrderKeys(order) || hasFullRuleOrderKeys(state.ruleOrder));
+        const preserved = new Set(state.ruleOrder.filter((key) => !active.has(key) && !wanted.has(key) &&
+          (fullOrder || (!key.startsWith("module:") && !key.startsWith("special:")))));
+        let index = 0;
+        const merged = state.ruleOrder.flatMap((key) => {
+          if (preserved.has(key)) return [key];
+          return wanted.has(key) ? [order[index++]] : [];
+        });
+        merged.push(...order.slice(index));
+        return { ruleOrder: normalizeRuleOrderForState({ ...state, ruleOrder: merged }) };
+      });
     },
 
     addCustomProxyGroup: (group: Omit<CustomProxyGroup, "id">) => {
@@ -160,19 +186,45 @@ export function createCustomActions(
     removeCustomProxyGroup: (id: string) => {
       setAndGenerateConfig((state) => {
         const removedGroup = state.customProxyGroups.find((g) => g.id === id);
+        if (!removedGroup) return state;
         const nextCustomProxyGroups = state.customProxyGroups.filter(
           (g) => g.id !== id,
         );
         const removedGroupName = removedGroup?.name?.trim() || "";
-        const nextCustomRuleSets = removedGroupName
-          ? state.customRuleSets.filter((ruleSet) => ruleSet.target !== removedGroupName)
-          : state.customRuleSets;
+        const removedTarget = { kind: "custom" as const, id };
+        const nextCustomRules = state.customRules.filter(
+          (rule) => !ruleTargetMatchesContainer(rule.target, removedTarget, removedGroupName, state),
+        );
+        const nextCustomRuleSets = state.customRuleSets.filter(
+          (ruleSet) => !ruleTargetMatchesContainer(ruleSet.target, removedTarget, removedGroupName, state),
+        );
+        const nextBuiltinRuleEdits = compactBuiltinRuleEdits(
+          Object.fromEntries(
+            Object.entries(state.builtinRuleEdits || {}).map(([key, edit]) => {
+              if (!ruleTargetMatchesContainer(edit?.target, removedTarget, removedGroupName, state)) return [key, edit];
+              const { target: _removedTarget, ...rest } = edit;
+              return [key, rest];
+            }),
+          ),
+        );
+        // 分组删除后监听绑定失去目标且无 UI 入口可清理，必须连带移除
+        const nextGroupListeners = state.groupListeners.filter(
+          (binding) => !(binding && binding.target && binding.target.kind === "custom" && binding.target.id === id),
+        );
         return {
           customProxyGroups: nextCustomProxyGroups,
+          customRules: nextCustomRules,
           customRuleSets: nextCustomRuleSets,
+          builtinRuleEdits: nextBuiltinRuleEdits,
+          ...(nextGroupListeners.length !== state.groupListeners.length
+            ? { groupListeners: nextGroupListeners }
+            : {}),
           ruleOrder: normalizeRuleOrderForState({
             ...state,
+            customProxyGroups: nextCustomProxyGroups,
+            customRules: nextCustomRules,
             customRuleSets: nextCustomRuleSets,
+            builtinRuleEdits: nextBuiltinRuleEdits,
           }),
         };
       });
@@ -214,6 +266,7 @@ export function createCustomActions(
           customProxyGroups: nextCustomProxyGroups,
           ruleOrder: normalizeRuleOrderForState({
             ...state,
+            customProxyGroups: nextCustomProxyGroups,
             customRules: nextCustomRules,
             customRuleSets: nextCustomRuleSets,
             builtinRuleEdits: nextBuiltinRuleEdits,

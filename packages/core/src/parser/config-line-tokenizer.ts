@@ -39,8 +39,9 @@ export function tokenizeConfigLine(line: string): {
 
   const type = tokens[0].toLowerCase();
   const host = stripQuotes(tokens[1]);
-  const port = Number(tokens[2]);
-  if (!host || !Number.isFinite(port) || port < 1 || port > 65535) {
+  const portText = stripQuotes(tokens[2]);
+  const port = Number(portText);
+  if (!host || !/^\d+$/.test(portText) || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("配置行中的地址或端口无效");
   }
 
@@ -167,7 +168,11 @@ export function applyCommonNodeParams(node: Record<string, unknown>, params: Rec
 
   const fastOpen = parseBooleanish(params["fast-open"] || params.tfo || params.fastopen);
   if (fastOpen !== undefined) {
-    node.tfo = fastOpen;
+    if (node.type === "tuic" || node.type === "hysteria") {
+      node["fast-open"] = fastOpen;
+      const tfo = parseBooleanish(params.tfo);
+      if (tfo !== undefined) node.tfo = tfo;
+    } else node.tfo = fastOpen;
   }
 
   const shadowTlsVersion = parseIntParam(params["shadow-tls-version"] || params["shadow_tls_version"]);

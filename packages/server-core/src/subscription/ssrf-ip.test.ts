@@ -36,6 +36,7 @@ describe("SSRF IP classification", () => {
       "::",
       "0:0:0:0:0:0:0:0",
       "::1",
+      "0:0:0:0:0:0:0:1",
       "fc00::1",
       "fd00::1",
       "fe80::1",
@@ -43,8 +44,20 @@ describe("SSRF IP classification", () => {
       "ff00::1",
       "2001:db8::1",
       "2001:0db8::1",
+      "100::1",
+      "100:0:0:1::1",
+      "2001:2::1",
+      "3fff::1",
+      "5f00::1",
+      "4000::1",
       "::ffff:127.0.0.1",
       "::ffff:c0a8:1",
+      "0:0:0:0:0:ffff:7f00:1",
+      "0:0:0:0:0:ffff:c0a8:1",
+      "::127.0.0.1",
+      "64:ff9b::127.0.0.1",
+      "64:ff9b:1:7f00:0:100::",
+      "2002:7f00:1::",
     ]) {
       expect(isPrivateOrReservedIp(ip), ip).toBe(true);
     }
@@ -52,6 +65,11 @@ describe("SSRF IP classification", () => {
     expect(isPrivateOrReservedIp("2001:db80::1")).toBe(false);
     expect(isPrivateOrReservedIp("::ffff:8.8.8.8")).toBe(false);
     expect(isPrivateOrReservedIp("::ffff:808:808")).toBe(false);
+    expect(isPrivateOrReservedIp("::8.8.8.8")).toBe(false);
+    expect(isPrivateOrReservedIp("64:ff9b::8.8.8.8")).toBe(false);
+    expect(isPrivateOrReservedIp("2002:0808:0808::")).toBe(false);
+    expect(isPrivateOrReservedIp("2001:3::1")).toBe(false);
+    expect(isPrivateOrReservedIp("2001:4:112::1")).toBe(false);
   });
 
   it("identifies the benchmark range commonly used by fake-ip DNS", () => {
@@ -67,6 +85,37 @@ describe("SSRF IP classification", () => {
       "198.18.3.6",
       "8.8.8.8",
     ]);
+  });
+
+  it("recognizes only the IPv6 benchmarking prefix as fake-ip", () => {
+    for (const ip of ["2001:2::7", "2001:0002:0000:ffff:ffff:ffff:ffff:ffff"]) {
+      expect(isBenchmarkReservedIp(ip), ip).toBe(true);
+      expect(isPrivateOrReservedIp(ip), ip).toBe(true);
+    }
+    for (const ip of ["2001:2:1::1", "2001:3::1", "2001:db8::1", "fd00::1", "::ffff:198.18.0.1"]) {
+      expect(isBenchmarkReservedIp(ip), ip).toBe(false);
+    }
+  });
+
+  it.each([
+    ["198.18.0.7", "2001:2::7"],
+    ["2001:2::7"],
+    ["2001:2::7", "2606:4700:4700::1111"],
+  ])("rechecks IPv6 fake-ip answers: %j", (...addresses) => {
+    expect(shouldRecheckFakeIpDnsAnswers(addresses)).toBe(true);
+    expect(selectDnsAddressesAfterFakeIpRecheck(addresses, ["2606:4700:4700::1111"]))
+      .toEqual(["2606:4700:4700::1111"]);
+    expect(selectDnsAddressesAfterFakeIpRecheck(addresses, [])).toEqual(addresses);
+    expect(selectDnsAddressesAfterFakeIpRecheck(addresses, ["fd00::1"])).toEqual(["fd00::1"]);
+  });
+
+  it.each([
+    ["2001:2::7", "fd00::1"],
+    ["198.18.0.7", "2001:2::7", "10.0.0.1"],
+    ["2001:2:1::7"],
+  ])("keeps mixed private or non-benchmark answers blocked: %j", (...addresses) => {
+    expect(shouldRecheckFakeIpDnsAnswers(addresses)).toBe(false);
+    expect(selectDnsAddressesAfterFakeIpRecheck(addresses, ["2606:4700:4700::1111"])).toEqual(addresses);
   });
 
   it("rechecks only fake-ip DNS answers and selects DoH results conservatively", () => {

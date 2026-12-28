@@ -96,6 +96,9 @@ vi.mock("@subboost/core/generator/proxy-groups", () => ({
 	      { id: "moved-rule", name: "Moved Rule", behavior: "domain", path: "geosite/moved-rule.mrs" },
 	    ] },
 	    { id: "fallback", name: "Fallback", category: "core", rules: [] },
+	    { id: "cn", name: "CN", category: "service", rules: [
+	      { id: "cn-ip", name: "CN IP", behavior: "ipcidr", path: "geoip/cn.mrs", noResolve: true },
+	    ] },
 	  ],
   generateProxyGroups: vi.fn(() => []),
 }));
@@ -133,9 +136,16 @@ vi.mock("./proxy-groups-module-card", () => ({
     return null;
   },
 }));
+vi.mock("./group-advanced-settings-dialog", () => ({
+  GroupAdvancedSettingsDialog: (props: any) => {
+    mocks.captures.settingsDialogs.push(props);
+    return null;
+  },
+}));
 
 import { ProxyGroupsCategories } from "./proxy-groups-categories";
 import { generateProxyGroups } from "@subboost/core/generator/proxy-groups";
+import { getEffectiveModuleRuleItems, isModuleRuleMovedFrom } from "@subboost/core/generator/module-rules";
 
 function renderCategories(overrides: Record<number, unknown> = {}) {
   stateMock.enabled = true;
@@ -146,6 +156,7 @@ function renderCategories(overrides: Record<number, unknown> = {}) {
   mocks.captures.inputs = [];
   mocks.captures.dropdownItems = [];
   mocks.captures.moduleCards = [];
+  mocks.captures.settingsDialogs = [];
   mocks.captures.customPanelRendered = false;
   mocks.captures.customRulesRendered = false;
   try {
@@ -165,6 +176,7 @@ function renderCategoryTree(overrides: Record<number, unknown> = {}) {
   mocks.captures.inputs = [];
   mocks.captures.dropdownItems = [];
   mocks.captures.moduleCards = [];
+  mocks.captures.settingsDialogs = [];
   mocks.captures.customPanelRendered = false;
   mocks.captures.customRulesRendered = false;
   try {
@@ -193,7 +205,7 @@ describe("ProxyGroupsCategories", () => {
     vi.clearAllMocks();
     stateMock.refOverride = undefined;
     mocks.confirmDialog.mockResolvedValue(true);
-    mocks.captures = { inputs: [], dropdownItems: [], moduleCards: [] };
+    mocks.captures = { inputs: [], dropdownItems: [], moduleCards: [], settingsDialogs: [] };
     mocks.store = {
       ruleProviderBaseUrl: "https://rules.example/base/",
       nodes: [],
@@ -231,6 +243,11 @@ describe("ProxyGroupsCategories", () => {
       proxyGroupAdvancedModeEnabled: false,
       setProxyGroupAdvancedModeEnabled: vi.fn(),
       updateProxyGroupAdvanced: vi.fn(),
+      groupListeners: [],
+      setGroupListener: vi.fn(),
+      dnsYaml: "",
+      mixedPort: 7890,
+      listenerPorts: {},
     };
   });
 
@@ -268,7 +285,8 @@ describe("ProxyGroupsCategories", () => {
     expect(html).toContain("grid-cols-[minmax(0,1fr)_96px]");
     expect(html).not.toContain("md:grid-cols-[minmax(0,1fr)_96px]");
     expect(html).toContain("min-w-0 space-y-1");
-    expect(html).toContain("h-9 w-full");
+    expect(html).toContain("text-xs text-amber-300");
+    expect(html).toContain('aria-label="高级模式"');
     expect(mocks.store.setRuleProviderBaseUrl).not.toHaveBeenCalled();
 
     expect(mocks.captures.moduleCards).toHaveLength(1);
@@ -304,22 +322,24 @@ describe("ProxyGroupsCategories", () => {
     card.onToggleRulesExpanded();
     expect(setters[3]).toHaveBeenCalledWith(expect.any(Function));
     card.onAddRules([{ id: "rule-a" }]);
-    expect(mocks.store.addModuleRules).toHaveBeenCalledWith("auto", [{ id: "rule-a" }]);
+    expect(mocks.store.addModuleRules).toHaveBeenCalledWith({ kind: "module", id: "auto" }, [{ id: "rule-a" }]);
     card.onAddRulesToModule("fallback", [{ id: "rule-b" }]);
-    expect(mocks.store.addModuleRules).toHaveBeenCalledWith("fallback", [{ id: "rule-b" }]);
+    expect(mocks.store.addModuleRules).toHaveBeenCalledWith({ kind: "module", id: "fallback" }, [{ id: "rule-b" }]);
     expect(mocks.store.toggleProxyGroup).toHaveBeenCalledWith("fallback");
 
     mocks.store.toggleProxyGroup.mockClear();
     card.onAddRulesToModule("auto", [{ id: "rule-c" }]);
-    expect(mocks.store.addModuleRules).toHaveBeenCalledWith("auto", [{ id: "rule-c" }]);
+    expect(mocks.store.addModuleRules).toHaveBeenCalledWith({ kind: "module", id: "auto" }, [{ id: "rule-c" }]);
     expect(mocks.store.toggleProxyGroup).not.toHaveBeenCalled();
 
     card.onRemoveExtraRule("rule-a");
-    expect(mocks.store.removeModuleRule).toHaveBeenCalledWith("auto", "rule-a");
+    expect(mocks.store.removeModuleRule).toHaveBeenCalledWith({ kind: "module", id: "auto" }, "rule-a");
     card.onMoveRule("rule-a", "top");
-    expect(mocks.store.moveModuleRule).toHaveBeenCalledWith("auto", "rule-a", "top");
-    card.onMoveManualRule("manual-1", "Fallback");
-    expect(mocks.store.updateCustomRule).toHaveBeenCalledWith("manual-1", { target: "Fallback" });
+    expect(mocks.store.moveModuleRule).toHaveBeenCalledWith({ kind: "module", id: "auto" }, "rule-a", "top");
+    card.onMoveManualRule("manual-1", { kind: "module", id: "fallback", name: "Fallback" });
+    expect(mocks.store.updateCustomRule).toHaveBeenCalledWith("manual-1", {
+      target: { kind: "module", id: "fallback" },
+    });
     card.onRestoreRule("rule-a");
     expect(mocks.store.restoreModuleRule).toHaveBeenCalledWith("auto", "rule-a");
     card.onResetRuleTarget("rule-a");
@@ -359,13 +379,13 @@ describe("ProxyGroupsCategories", () => {
 
     const customRule = { id: "geo", name: "Geo", behavior: "domain", path: "geo.txt", noResolve: true };
     mocks.captures.moduleCards[0].onAddRuleToCustomGroup("custom-1", customRule);
-    expect(mocks.store.addModuleRules).toHaveBeenCalledWith("custom-1", [customRule]);
+    expect(mocks.store.addModuleRules).toHaveBeenCalledWith({ kind: "custom", id: "custom-1" }, [customRule]);
 
     mocks.store.customRuleSets = [{ id: "geo", name: "Geo", behavior: "domain", path: "geo.txt", target: "Custom" }];
     mocks.store.addModuleRules.mockClear();
     renderCategories({ 0: new Set(["core"]) });
     mocks.captures.moduleCards[0].onAddRuleToCustomGroup("custom-1", customRule);
-    expect(mocks.store.addModuleRules).toHaveBeenCalledWith("custom-1", [customRule]);
+    expect(mocks.store.addModuleRules).toHaveBeenCalledWith({ kind: "custom", id: "custom-1" }, [customRule]);
 
     mocks.store.customProxyGroups = [{ id: "custom-1", name: "Custom" }];
     renderCategories({ 0: new Set(["core"]) });
@@ -379,7 +399,7 @@ describe("ProxyGroupsCategories", () => {
       path: "/geo-off.txt",
       noResolve: false,
     });
-    expect(mocks.store.addModuleRules).toHaveBeenCalledWith("custom-1", [
+    expect(mocks.store.addModuleRules).toHaveBeenCalledWith({ kind: "custom", id: "custom-1" }, [
       {
         id: "geo-no-resolve-off",
         name: "Geo Off",
@@ -416,29 +436,145 @@ describe("ProxyGroupsCategories", () => {
     expect(card.hiddenPresetRuleIds.auto).toContain("auto-rule");
     expect(card.hiddenPresetRuleIds.auto).toContain("moved-rule");
 
-    card.onChangeGroupType({ groupType: "load-balance" });
+    // 类型/监听改动统一走高级设置弹窗
+    card.onOpenAdvancedSettings();
+    expect(stateMock.setters[4]).toHaveBeenCalledWith("auto");
+
+    renderCategories({ 0: new Set(["core"]), 4: "auto" });
+    const settingsDialog = mocks.captures.settingsDialogs[0];
+    expect(settingsDialog.groupName).toBe("Auto Override");
+    settingsDialog.onSave({ groupType: "load-balance", strategy: "round-robin", listener: null });
     expect(mocks.store.updateProxyGroupAdvanced).toHaveBeenCalledWith("auto", {
       groupType: "load-balance",
       strategy: "round-robin",
     });
-    card.onChangeGroupType({ groupType: "fallback", strategy: "consistent-hashing" });
+    expect(mocks.store.setGroupListener).toHaveBeenCalledWith({ kind: "module", id: "auto" }, null);
+
+    settingsDialog.onSave({ groupType: "fallback", listener: { port: 7891, enabled: true, allowLan: false } });
     expect(mocks.store.updateProxyGroupAdvanced).toHaveBeenCalledWith("auto", {
       groupType: "fallback",
       strategy: undefined,
     });
-
-    mocks.store.proxyGroupAdvanced = { auto: {} };
-    renderCategories({ 0: new Set(["core"]) });
-    mocks.captures.moduleCards[0].onChangeGroupType({ groupType: "load-balance" });
-    expect(mocks.store.updateProxyGroupAdvanced).toHaveBeenCalledWith("auto", {
-      groupType: "load-balance",
-      strategy: "round-robin",
-    });
+    expect(mocks.store.setGroupListener).toHaveBeenCalledWith(
+      { kind: "module", id: "auto" },
+      { port: 7891, enabled: true, allowLan: false }
+    );
 
     const advancedElement = card.renderAdvancedContent(React.createElement("div", null, "rules"), 2);
     expect(advancedElement.props.target).toEqual({ kind: "module", id: "auto", name: "Auto Override" });
     advancedElement.props.onChange({ sourceIds: ["source-a"] });
     expect(mocks.store.updateProxyGroupAdvanced).toHaveBeenCalledWith("auto", { sourceIds: ["source-a"] });
+  });
+
+  it.each(["module", "custom"])("distinguishes moved and removed rules targeting a %s group", (kind) => {
+    mocks.store.hiddenProxyGroups = [];
+    const targetId = kind === "module" ? "fallback" : "custom-1";
+    const targetKey = kind === "module" ? targetId : `custom:${targetId}`;
+    mocks.store.customProxyGroups = [{ id: "custom-1", name: "Custom", groupType: "select" }];
+    mocks.store.builtinRuleEdits = {
+      "module:auto:moved-rule": { target: { kind, id: targetId } },
+    };
+    renderCategories({ 0: new Set(["core"]) });
+    let card = mocks.captures.moduleCards[0];
+    expect(isModuleRuleMovedFrom("auto", "moved-rule", card.ruleSetsByTarget)).toBe(true);
+    expect(card.ruleSetsByTarget[targetKey].map((rule: any) => rule.id)).toContain("moved-rule");
+    if (kind === "module") {
+      const targetCard = mocks.captures.moduleCards.find((item: any) => item.module.id === targetId);
+      expect(getEffectiveModuleRuleItems(targetCard.module, card.ruleSetsByTarget, card.hiddenPresetRuleIds)
+        .find((rule) => rule.id === "moved-rule")?.source).toBe("preset");
+    }
+
+    mocks.store.builtinRuleEdits["module:auto:moved-rule"].enabled = false;
+    renderCategories({ 0: new Set(["core"]) });
+    card = mocks.captures.moduleCards[0];
+    expect(card.hiddenPresetRuleIds.auto).toContain("moved-rule");
+    expect(card.ruleSetsByTarget[targetKey] ?? []).toEqual([]);
+    expect(isModuleRuleMovedFrom("auto", "moved-rule", card.ruleSetsByTarget)).toBe(false);
+
+    mocks.store.builtinRuleEdits = {};
+    renderCategories({ 0: new Set(["core"]) });
+    card = mocks.captures.moduleCards[0];
+    expect(getEffectiveModuleRuleItems(card.module, card.ruleSetsByTarget, card.hiddenPresetRuleIds)
+      .map((rule) => rule.id)).toContain("moved-rule");
+    expect(card.ruleSetsByTarget[targetKey] ?? []).toEqual([]);
+  });
+
+  it.each([true, false])("projects moved CN IP no-resolve=%s into the target group", (noResolve) => {
+    mocks.store.customRuleSets = [];
+    mocks.store.cnIpNoResolve = noResolve;
+    mocks.store.builtinRuleEdits = {
+      "module:cn:cn-ip": { target: { kind: "module", id: "auto" } },
+    };
+    renderCategories({ 0: new Set(["core"]) });
+    expect(mocks.captures.moduleCards[0].ruleSetsByTarget.auto).toEqual([
+      expect.objectContaining({ id: "cn-ip", noResolve }),
+    ]);
+  });
+
+  it("projects structured custom targets to their own group when names collide", () => {
+    mocks.store.customProxyGroups = [{ id: "same", name: "CN", groupType: "select" }];
+    mocks.store.customRuleSets = [{ id: "custom-set", name: "Custom Set", behavior: "domain", path: "geosite/custom-set.mrs", target: { kind: "custom", id: "same" } }];
+    mocks.store.builtinRuleEdits = { "module:auto:moved-rule": { target: { kind: "custom", id: "same" } } };
+    renderCategories({ 0: new Set(["core", "service"]) });
+    const view = mocks.captures.moduleCards[0].ruleSetsByTarget;
+    expect(view.cn ?? []).not.toContainEqual(expect.objectContaining({ id: "custom-set" }));
+    expect(view.cn ?? []).not.toContainEqual(expect.objectContaining({ id: "moved-rule" }));
+    expect(view["custom:same"]).toContainEqual(expect.objectContaining({ id: "moved-rule" }));
+  });
+
+  it("warns when restoring a preset would duplicate an existing custom provider", () => {
+    mocks.store.customRuleSets = [{ id: "auto-rule", name: "Custom", behavior: "domain", path: "geosite/custom.mrs", target: "Fallback" }];
+    renderCategories({ 0: new Set(["core"]) });
+    mocks.captures.moduleCards[0].onRestoreRule("auto-rule");
+    expect(mocks.store.restoreModuleRule).not.toHaveBeenCalled();
+    expect(mocks.toast).toHaveBeenCalledWith(expect.objectContaining({ variant: "warning" }));
+  });
+
+  it.each([{ kind: "module", id: "auto" }, { kind: "custom", id: "missing" }])(
+    "keeps the source active when the saved target resolves to its default: %j", (target) => {
+      mocks.store.customRuleSets = [];
+      mocks.store.builtinRuleEdits = { "module:auto:moved-rule": { target } };
+      renderCategories({ 0: new Set(["core"]) });
+      const card = mocks.captures.moduleCards[0];
+      expect(card.hiddenPresetRuleIds.auto ?? []).toEqual([]);
+      expect(isModuleRuleMovedFrom("auto", "moved-rule", card.ruleSetsByTarget)).toBe(false);
+      expect(getEffectiveModuleRuleItems(card.module, card.ruleSetsByTarget, card.hiddenPresetRuleIds)
+        .filter((rule) => rule.id === "moved-rule")).toHaveLength(1);
+    },
+  );
+
+  it("builds proxy-group previews from effective nodes", () => {
+    mocks.store.nodes = [
+      {
+        name: "TAG-Notice",
+        _originName: "套餐到期提醒",
+        type: "ss",
+        server: "notice.example.com",
+        port: 8388,
+        cipher: "aes-128-gcm",
+        password: "secret",
+      },
+      {
+        name: "US",
+        type: "ss",
+        server: "us.example.com",
+        port: 8388,
+        cipher: "aes-128-gcm",
+        password: "secret",
+      },
+    ];
+    mocks.store.nodeNameFilter = {
+      enabled: true,
+      excludeRegexes: ["套餐到期"],
+    };
+
+    renderCategories({ 0: new Set(["core"]) });
+
+    expect(vi.mocked(generateProxyGroups)).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        nodes: [expect.objectContaining({ name: "US" })],
+      }),
+    );
   });
 
   it("renders custom category and disabled non-core module branches", async () => {
@@ -486,7 +622,7 @@ describe("ProxyGroupsCategories", () => {
     expect(setters[0]).toHaveBeenCalledWith(expect.any(Function));
     expect((setters[0] as any).lastValue.has("core")).toBe(false);
 
-    categoryButtons[1].props.onClick();
+    categoryButtons[2].props.onClick();
     expect((setters[0] as any).lastValue.has("custom")).toBe(true);
   });
 });

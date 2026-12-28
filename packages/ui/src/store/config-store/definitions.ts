@@ -4,7 +4,10 @@ import type {
   CustomProxyGroup,
   CustomRule,
   CustomRuleSet,
+  GroupListenerBinding,
+  GroupListenerTarget,
   ProxyGroupAdvancedConfig,
+  ProxyGroupRuleTarget,
   TemplateType,
 } from "@subboost/core/types/config";
 import { DEFAULT_BASE_CONFIG_YAML, DEFAULT_SUBBOOST_CONFIG } from "@subboost/core/config/defaults";
@@ -17,6 +20,10 @@ import {
 } from "@subboost/core/subscription/import-error";
 import type { SubscriptionUserInfo } from "@subboost/core/subscription/subscription-userinfo";
 import { tryNormalizeSubscriptionUrlInput } from "@subboost/core/subscription/url-input";
+import {
+  DEFAULT_NODE_NAME_FILTER_CONFIG,
+  type NodeNameFilterConfig,
+} from "@subboost/core/subscription/node-name-filter";
 import { getActiveProductApiAdapter } from "@subboost/ui/product/api-adapter";
 import {
   getNodeSourceIds,
@@ -30,8 +37,16 @@ import {
 
 export { DEFAULT_BASE_CONFIG_YAML };
 export type RuleSetDraft = Omit<CustomRuleSet, "target">;
-export type { BuiltinRuleEdits, CustomRuleSet, ProxyGroupAdvancedConfig };
+export type { BuiltinRuleEdits, CustomRuleSet, GroupListenerBinding, GroupListenerTarget, ProxyGroupAdvancedConfig };
 export type { DialerProxyGroup, SubBoostTemplateConfig } from "@subboost/core/types/template-config";
+export type { NodeNameFilterConfig } from "@subboost/core/subscription/node-name-filter";
+
+export type ConfigHistoryEntry =
+  | string
+  | {
+      yaml: string;
+      nodeNameFilter: NodeNameFilterConfig;
+    };
 
 // 预设的中转组名称
 export const PRESET_RELAY_NAMES = [
@@ -151,6 +166,8 @@ export async function fetchUrlContentInBrowser(
 }
 
 export interface ConfigState {
+  /** Changes when a new editor session replaces the current draft; never persisted. */
+  draftRevision: number;
   // 节点相关
   nodes: ParsedNode[];
   deletedNodeNames: string[];
@@ -164,6 +181,7 @@ export interface ConfigState {
   }>;
   parseErrors: string[];
   isLoading: boolean;
+  nodeNameFilter: NodeNameFilterConfig;
 
   // 订阅源
   sources: SubscriptionSource[];
@@ -205,6 +223,7 @@ export interface ConfigState {
   allowLan: boolean;
   testUrl: string;
   testInterval: number;
+  sharedHealthChecks: boolean;
   ruleProviderBaseUrl: string;
   cnIpNoResolve: boolean;
   experimentalCnUseCnRuleSet: boolean;
@@ -212,12 +231,15 @@ export interface ConfigState {
   // 节点监听端口（用于生成 listeners）
   listenerPorts: Record<string, number>;
 
+  // 分组监听：按稳定 ID 给策略组绑定 mixed inbound 端口（用于生成 listeners）
+  groupListeners: GroupListenerBinding[];
+
   // 生成结果
   generatedYaml: string;
   generatedYamlError: string | null;
 
   // 历史记录（用于撤销）
-  history: string[];
+  history: ConfigHistoryEntry[];
   historyIndex: number;
 }
 
@@ -236,7 +258,8 @@ export interface ConfigActions {
   restoreNodeName: (nodeName: string) => void;
   restoreDeletedNode: (originName: string) => void;
   moveNode: (nodeName: string, direction: "up" | "down") => void;
-  setNodeOrder: (nodeName: string, order: number) => void;
+  setNodeOrder: (nodeName: string, order: number, scopeNodeNames?: string[]) => void;
+  setNodeNameFilter: (config: NodeNameFilterConfig) => void;
 
   // 模板和配置
   setTemplate: (template: TemplateType) => void;
@@ -248,7 +271,7 @@ export interface ConfigActions {
   addCustomRules: (rules: CustomRule[]) => void;
   updateCustomRule: (id: string, rule: Partial<Omit<CustomRule, "id">>) => void;
   removeCustomRule: (index: number) => void;
-  setRuleOrder: (order: string[]) => void;
+  setRuleOrder: (order: string[], allRulesMode?: boolean) => void;
 
   // 自定义分流组
   addCustomProxyGroup: (group: Omit<CustomProxyGroup, "id">) => void;
@@ -262,17 +285,19 @@ export interface ConfigActions {
   updateProxyGroupAdvanced: (moduleId: string, patch: Partial<ProxyGroupAdvancedConfig>) => void;
 
   // 规则集与内置规则编辑
-  addModuleRules: (moduleId: string, rules: RuleSetDraft[]) => void;
+  addModuleRules: (moduleId: ProxyGroupRuleTarget, rules: RuleSetDraft[]) => void;
   updateModuleRule: (
-    moduleId: string,
+    moduleId: ProxyGroupRuleTarget,
     ruleId: string,
-    rule: Partial<Omit<RuleSetDraft, "id">>
+    rule: Partial<Omit<RuleSetDraft, "id">>,
+    sourceTarget?: ProxyGroupRuleTarget
   ) => void;
-  removeModuleRule: (moduleId: string, ruleId: string) => void;
+  removeModuleRule: (moduleId: ProxyGroupRuleTarget, ruleId: string, sourceTarget?: ProxyGroupRuleTarget) => void;
   moveModuleRule: (
-    moduleId: string,
+    moduleId: ProxyGroupRuleTarget,
     ruleId: string,
-    target: { kind: "module" | "custom"; id: string }
+    target: { kind: "module" | "custom"; id: string },
+    sourceTarget?: ProxyGroupRuleTarget
   ) => void;
   restoreModuleRule: (moduleId: string, ruleId: string) => void;
   resetModuleRuleTarget: (moduleId: string, ruleId: string) => void;
@@ -294,12 +319,17 @@ export interface ConfigActions {
   setAllowLan: (allow: boolean) => void;
   setTestUrl: (url: string) => void;
   setTestInterval: (interval: number) => void;
+  setSharedHealthChecks: (enabled: boolean) => void;
   setRuleProviderBaseUrl: (url: string) => void;
   setProxyGroupAdvancedModeEnabled: (value: boolean) => void;
   setCnIpNoResolve: (value: boolean) => void;
   setExperimentalCnUseCnRuleSet: (value: boolean) => void;
   setListenerPort: (nodeName: string, port: number | null) => void;
   bulkSetListenerPorts: (patch: Record<string, number | null>) => void;
+  setGroupListener: (
+    target: GroupListenerTarget,
+    config: { port: number; enabled?: boolean; allowLan?: boolean } | null
+  ) => void;
 
   // 生成配置
   generateConfig: () => string;
@@ -325,11 +355,16 @@ export interface ConfigActions {
 }
 
 export const initialState: ConfigState = {
+  draftRevision: 0,
   nodes: [],
   deletedNodeNames: [],
   deletedNodes: [],
   parseErrors: [],
   isLoading: false,
+  nodeNameFilter: {
+    enabled: DEFAULT_NODE_NAME_FILTER_CONFIG.enabled,
+    excludeRegexes: [...DEFAULT_NODE_NAME_FILTER_CONFIG.excludeRegexes],
+  },
   sources: [
     { id: "1", type: "url", content: "" },
     { id: "2", type: "yaml", content: "" },
@@ -356,10 +391,12 @@ export const initialState: ConfigState = {
   allowLan: DEFAULT_SUBBOOST_CONFIG.allowLan,
   testUrl: DEFAULT_SUBBOOST_CONFIG.testUrl,
   testInterval: DEFAULT_SUBBOOST_CONFIG.testInterval,
+  sharedHealthChecks: DEFAULT_SUBBOOST_CONFIG.sharedHealthChecks,
   ruleProviderBaseUrl: DEFAULT_SUBBOOST_CONFIG.ruleProviderBaseUrl,
   cnIpNoResolve: DEFAULT_SUBBOOST_CONFIG.cnIpNoResolve,
   experimentalCnUseCnRuleSet: DEFAULT_SUBBOOST_CONFIG.experimentalCnUseCnRuleSet,
   listenerPorts: {},
+  groupListeners: [],
   generatedYaml: "",
   generatedYamlError: null,
   history: [],

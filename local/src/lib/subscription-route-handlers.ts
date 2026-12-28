@@ -1,5 +1,5 @@
 import { withCurrentAdmin } from "@local/lib/api-auth";
-import { apiError, json, readJsonBody } from "@local/lib/http";
+import { apiError, json, jsonBodyError, LOCAL_JSON_BODY_LIMITS, readJsonBody } from "@local/lib/http";
 import { LocalUserPolicyError } from "@local/lib/user-quota";
 import {
   createSubscription,
@@ -20,11 +20,11 @@ export async function listSubscriptionsResponse() {
 
 export async function createSubscriptionResponse(request: Request) {
   return withCurrentAdmin(async (admin) => {
-    const body = await readJsonBody(request);
-    if (!body) return apiError("Invalid JSON body.", "BAD_REQUEST", 400);
+    const parsedBody = await readJsonBody(request, LOCAL_JSON_BODY_LIMITS.subscription);
+    if (!parsedBody.ok) return jsonBodyError(parsedBody);
 
     try {
-      const subscription = await createSubscription(admin.id, body);
+      const subscription = await createSubscription(admin.id, parsedBody.value);
       return json({ subscription }, 201);
     } catch (error) {
       if (error instanceof LocalUserPolicyError) return apiError(error.message, error.code, error.status);
@@ -43,7 +43,9 @@ export async function getSubscriptionResponse(id: string) {
 
 export async function updateSubscriptionResponse(request: Request, id: string) {
   return withCurrentAdmin(async (admin) => {
-    const body = await readJsonBody(request);
+    const parsedBody = await readJsonBody(request, LOCAL_JSON_BODY_LIMITS.subscription);
+    if (!parsedBody.ok) return jsonBodyError(parsedBody);
+    const body = parsedBody.value;
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return apiError("Invalid JSON body.", "BAD_REQUEST", 400);
     }

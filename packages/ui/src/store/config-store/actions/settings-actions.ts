@@ -1,4 +1,5 @@
 import type { ConfigActions } from "../definitions";
+import { parseNodeNameFilterConfig } from "@subboost/core/subscription/node-name-filter";
 import type { GetState, SetAndGenerateConfig, SetState } from "../store-types";
 
 type SettingsActions = Pick<
@@ -8,7 +9,9 @@ type SettingsActions = Pick<
   | "setAllowLan"
   | "setTestUrl"
   | "setTestInterval"
+  | "setSharedHealthChecks"
   | "setRuleProviderBaseUrl"
+  | "setNodeNameFilter"
   | "setProxyGroupAdvancedModeEnabled"
   | "setCnIpNoResolve"
   | "setExperimentalCnUseCnRuleSet"
@@ -40,8 +43,18 @@ export function createSettingsActions(
       setAndGenerateConfig(() => ({ testInterval: interval }));
     },
 
+    setSharedHealthChecks: (enabled: boolean) => {
+      setAndGenerateConfig(() => ({ sharedHealthChecks: enabled === true }));
+    },
+
     setRuleProviderBaseUrl: (url: string) => {
       setAndGenerateConfig(() => ({ ruleProviderBaseUrl: url }));
+    },
+
+    setNodeNameFilter: (config) => {
+      setAndGenerateConfig(() => ({
+        nodeNameFilter: parseNodeNameFilterConfig(config),
+      }));
     },
 
     setProxyGroupAdvancedModeEnabled: (value: boolean) => {
