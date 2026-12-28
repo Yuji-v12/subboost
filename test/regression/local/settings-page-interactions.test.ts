@@ -15,6 +15,9 @@ const harness = vi.hoisted(() => ({
     logout: vi.fn(),
     user: null as null | {
       username: string;
+      isAdmin?: boolean;
+      expiresAt?: string;
+      isExpired?: boolean;
       subscriptionCount: number;
       quota: { maxSubscriptions: number };
     },
@@ -133,7 +136,7 @@ describe("local source-import settings interactions", () => {
     const view = renderSettings();
 
     expect(view.html).toContain("未登录");
-    expect(view.setters[1]).toHaveBeenCalledWith(false);
+    expect(view.setters[2]).toHaveBeenCalledWith(false);
     expect(view.switches[0]).toMatchObject({ disabled: true, checked: false });
     expect(fetchMock).not.toHaveBeenCalled();
     view.cleanups[0]();
@@ -142,19 +145,21 @@ describe("local source-import settings interactions", () => {
   it("loads a valid persisted value for an authenticated administrator", async () => {
     harness.userState.user = {
       username: "admin",
+      isAdmin: true,
       subscriptionCount: 2,
       quota: { maxSubscriptions: 9 },
     };
-    vi.stubGlobal("fetch", vi.fn(async () => response({ allowUnsafeSubscriptionSources: true })));
+    vi.stubGlobal("fetch", vi.fn(async () => response({ allowUnsafeSubscriptionSources: true, canManage: true })));
 
     const view = renderSettings();
     await flushPromises();
 
     expect(view.html).toContain("2 / 9");
+    expect(view.setters[1]).toHaveBeenCalledWith(true);
     expect(view.setters[0]).toHaveBeenCalledWith(true);
-    expect(view.setters[1]).toHaveBeenNthCalledWith(1, true);
-    expect(view.setters[1]).toHaveBeenLastCalledWith(false);
-    expect(view.setters[3]).toHaveBeenCalledWith(null);
+    expect(view.setters[2]).toHaveBeenNthCalledWith(1, true);
+    expect(view.setters[2]).toHaveBeenLastCalledWith(false);
+    expect(view.setters[4]).toHaveBeenCalledWith(null);
     expect(harness.userState.fetchUser).toHaveBeenCalledTimes(1);
   });
 
@@ -172,8 +177,8 @@ describe("local source-import settings interactions", () => {
     const view = renderSettings();
     await flushPromises();
 
-    expect(view.setters[3]).toHaveBeenCalledWith("加载失败，请刷新重试");
-    expect(view.setters[1]).toHaveBeenLastCalledWith(false);
+    expect(view.setters[4]).toHaveBeenCalledWith("加载失败，请刷新重试");
+    expect(view.setters[2]).toHaveBeenLastCalledWith(false);
   });
 
   it("does not update state after the settings effect is cancelled", async () => {
@@ -189,12 +194,12 @@ describe("local source-import settings interactions", () => {
 
     const view = renderSettings();
     view.cleanups[0]();
-    resolveFetch(response({ allowUnsafeSubscriptionSources: true }));
+    resolveFetch(response({ allowUnsafeSubscriptionSources: true, canManage: true }));
     await flushPromises();
 
     expect(view.setters[0]).not.toHaveBeenCalled();
-    expect(view.setters[1]).toHaveBeenCalledTimes(1);
-    expect(view.setters[3]).toHaveBeenCalledTimes(1);
+    expect(view.setters[2]).toHaveBeenCalledTimes(1);
+    expect(view.setters[4]).toHaveBeenCalledTimes(1);
   });
 
   it("ignores a rejected settings request after cancellation", async () => {
@@ -214,8 +219,26 @@ describe("local source-import settings interactions", () => {
     rejectFetch(new Error("cancelled request"));
     await flushPromises();
 
-    expect(view.setters[3]).toHaveBeenCalledTimes(1);
-    expect(view.setters[1]).toHaveBeenCalledTimes(1);
+    expect(view.setters[4]).toHaveBeenCalledTimes(1);
+    expect(view.setters[2]).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])("disables the setting for a member with expiry status %s", async (isExpired) => {
+    harness.userState.user = {
+      username: "member", expiresAt: new Date(0).toISOString(), isExpired,
+      subscriptionCount: 0, quota: { maxSubscriptions: 1 },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({ allowUnsafeSubscriptionSources: false }))
+      .mockResolvedValueOnce({ ok: false, status: 403 }));
+    const view = renderSettings({ 2: false, 4: "已撤权" });
+    await flushPromises();
+    expect(view.switches[0].disabled).toBe(true);
+    expect(view.html.includes("（已到期）")).toBe(isExpired);
+    expect(view.html).toContain("已撤权");
+    expect(view.setters[1]).toHaveBeenCalledWith(false);
+    view.switches[0].onCheckedChange(true);
+    await flushPromises();
+    expect(view.setters[4]).toHaveBeenLastCalledWith("仅管理员可修改此设置");
   });
 
   it("saves a toggle and redirects after logout", async () => {
@@ -225,11 +248,12 @@ describe("local source-import settings interactions", () => {
       quota: { maxSubscriptions: 9 },
     };
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(response({ allowUnsafeSubscriptionSources: false }))
-      .mockResolvedValueOnce(response({ allowUnsafeSubscriptionSources: true }));
+      .mockResolvedValueOnce(response({ allowUnsafeSubscriptionSources: false, canManage: true }))
+      .mockResolvedValueOnce(response({ allowUnsafeSubscriptionSources: true, canManage: true }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const view = renderSettings();
+    const view = renderSettings({ 1: true, 2: false });
+    expect(view.switches[0].disabled).toBe(false);
     await flushPromises();
     view.switches[0].onCheckedChange(true);
     await flushPromises();
@@ -241,8 +265,8 @@ describe("local source-import settings interactions", () => {
       body: JSON.stringify({ allowUnsafeSubscriptionSources: true }),
     }));
     expect(view.setters[0]).toHaveBeenCalledWith(true);
-    expect(view.setters[2]).toHaveBeenNthCalledWith(1, true);
-    expect(view.setters[2]).toHaveBeenLastCalledWith(false);
+    expect(view.setters[3]).toHaveBeenNthCalledWith(1, true);
+    expect(view.setters[3]).toHaveBeenLastCalledWith(false);
     expect(window.location.href).toBe("/login");
   });
 
@@ -256,18 +280,18 @@ describe("local source-import settings interactions", () => {
       quota: { maxSubscriptions: 9 },
     };
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(response({ allowUnsafeSubscriptionSources: true }))
+      .mockResolvedValueOnce(response({ allowUnsafeSubscriptionSources: true, canManage: true }))
       .mockResolvedValueOnce(patchResponse);
     vi.stubGlobal("fetch", fetchMock);
 
-    const view = renderSettings({ 0: true });
+    const view = renderSettings({ 0: true, 1: true, 2: false });
     await flushPromises();
     view.switches[0].onCheckedChange(false);
     await flushPromises();
 
     expect(view.setters[0]).toHaveBeenCalledWith(false);
     expect(view.setters[0]).toHaveBeenLastCalledWith(true);
-    expect(view.setters[3]).toHaveBeenCalledWith("保存失败，请重试");
-    expect(view.setters[2]).toHaveBeenLastCalledWith(false);
+    expect(view.setters[4]).toHaveBeenCalledWith("保存失败，请重试");
+    expect(view.setters[3]).toHaveBeenLastCalledWith(false);
   });
 });

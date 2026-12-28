@@ -6,7 +6,7 @@ const mocks = vi.hoisted(() => ({
   prisma: {
     localAdmin: {
       findUnique: vi.fn(),
-      update: vi.fn(),
+      updateMany: vi.fn(),
     },
   },
 }));
@@ -31,7 +31,7 @@ function request(pathname: string, body: unknown) {
 describe("local source-import route edge behavior", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.getCurrentAdmin.mockResolvedValue({ id: "admin-1", username: "admin" });
+    mocks.getCurrentAdmin.mockResolvedValue({ id: "admin-1", username: "admin", isAdmin: true, expiresAt: null });
     mocks.importSourceUrlDirect.mockResolvedValue({
       ok: true,
       content: "ss://node",
@@ -58,7 +58,7 @@ describe("local source-import route edge behavior", () => {
 
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toMatchObject({ code: "VALIDATION_ERROR" });
-    expect(mocks.prisma.localAdmin.update).not.toHaveBeenCalled();
+    expect(mocks.prisma.localAdmin.updateMany).not.toHaveBeenCalled();
   });
 
   it("normalizes non-string source fields to empty values", async () => {
@@ -73,7 +73,7 @@ describe("local source-import route edge behavior", () => {
       url: "",
       userinfoUrl: undefined,
       userinfoUserAgent: undefined,
-    });
+    }, "admin-1");
   });
 
   it("maps a format failure without an HTTP status to a bad request", async () => {

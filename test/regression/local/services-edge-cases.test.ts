@@ -26,7 +26,9 @@ const mocks = vi.hoisted(() => ({
   validateSubBoostTemplateConfig: vi.fn(),
   prisma: {
     $transaction: vi.fn(),
+    localAdmin: { findUnique: vi.fn() },
     localTemplate: {
+      count: vi.fn(),
       create: vi.fn(),
       delete: vi.fn(),
       findFirst: vi.fn(),
@@ -216,6 +218,8 @@ describe("public local services remaining branch coverage", () => {
   });
 
   it("rejects overlong template names before validation", async () => {
+    mocks.prisma.localAdmin.findUnique.mockResolvedValue({ isAdmin: true, expiresAt: null });
+    mocks.prisma.localTemplate.count.mockResolvedValue(0);
     await expect(createTemplate("owner-1", { name: "x".repeat(101), config: {} })).rejects.toThrow("Invalid name.");
     expect(mocks.validateSubBoostTemplateConfig).not.toHaveBeenCalled();
   });
