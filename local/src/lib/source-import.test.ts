@@ -552,5 +552,16 @@ describe("local source import transport", () => {
 
     await expect(fetchSourceUserInfoHeadersDirect({ content: "https://example.com/sub" })).resolves.toBeUndefined();
     await expect(fetchSourceUserInfoHeadersDirect({ userinfoUserAgent: "Custom UA" })).resolves.toBeUndefined();
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns no supplemental headers on a failed UA-only request", async () => {
+    mocks.getAllowUnsafeSubscriptionSources.mockResolvedValue(true);
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(response("", { status: 500 }));
+    await expect(fetchSourceUserInfoHeadersDirect({
+      content: "https://example.com/sub", userinfoUserAgent: "Custom UA",
+    }, "owner")).resolves.toBeUndefined();
+    expect(mocks.getAllowUnsafeSubscriptionSources).toHaveBeenCalledWith("owner");
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 });

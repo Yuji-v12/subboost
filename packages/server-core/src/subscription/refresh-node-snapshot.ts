@@ -47,7 +47,6 @@ type UrlRefreshState = {
   source: SavedSource;
   fetchedOk: boolean;
   contentUserInfo: SubscriptionUserInfo;
-  previousUserInfo?: SubscriptionUserInfo;
 };
 
 export type RefreshNodeSnapshotFailedSource = {
@@ -257,15 +256,8 @@ export async function refreshNodeSnapshot(
         typeof options.fetchUrlUserInfo === "function" &&
         shouldFetchSupplementalUserInfoForSource(source)
       ) {
-        const headers = await fetchSupplementalHeaders(source);
-        if (headers) {
-          setSourceSubscriptionInfo(source.id, supplementalUserInfoFromHeaders(headers));
-        } else if (source.subscriptionUserInfo) {
-          sourceUserInfoContributions.set(
-            source.id,
-            normalizeSubscriptionUserInfo(source.subscriptionUserInfo)
-          );
-        }
+        const info = supplementalUserInfoFromHeaders(await fetchSupplementalHeaders(source));
+        if (hasSubscriptionUserInfo(info)) setSourceSubscriptionInfo(source.id, info);
       }
       continue;
     }
@@ -286,7 +278,6 @@ export async function refreshNodeSnapshot(
         source,
         fetchedOk,
         contentUserInfo: resolvedUserInfo,
-        previousUserInfo: source.subscriptionUserInfo,
       });
 
       if (!fetchedOk) {
@@ -384,23 +375,14 @@ export async function refreshNodeSnapshot(
       usedUrlFetch &&
       (shouldFetchSupplemental || !hasContentUserInfo);
 
-    let supplementalInfo: SubscriptionUserInfo | undefined;
-    let supplementalHeaders: Record<string, string> | undefined;
-    if (canFetchSupplemental) {
-      supplementalHeaders = await fetchSupplementalHeaders(source);
-      supplementalInfo = supplementalUserInfoFromHeaders(supplementalHeaders);
-    }
-
-    if (state.fetchedOk || supplementalHeaders) {
-      const finalInfo = combineSourceUserInfo(supplementalInfo, state.contentUserInfo);
-      setSourceSubscriptionInfo(source.id, finalInfo, { updateSnapshot: true });
-      continue;
-    }
-
-    // 内容刷新失败且没有补充头时：保留该来源上一轮快照，但不把旧快照计入本次合计/到期时间。
-    const normalizedContent = normalizeSubscriptionUserInfo(state.contentUserInfo);
-    if (hasSubscriptionUserInfo(normalizedContent)) sourceUserInfoContributions.set(source.id, normalizedContent);
-    else sourceUserInfoContributions.delete(source.id);
+    const supplementalInfo = canFetchSupplemental
+      ? supplementalUserInfoFromHeaders(await fetchSupplementalHeaders(source))
+      : undefined;
+    // Keep the cached snapshot on failure, but aggregate only this refresh's data.
+    const finalInfo = combineSourceUserInfo(supplementalInfo, state.contentUserInfo);
+    setSourceSubscriptionInfo(source.id, finalInfo, {
+      updateSnapshot: state.fetchedOk || hasSubscriptionUserInfo(supplementalInfo),
+    });
   }
 
   const aggregateUserInfo: SubscriptionUserInfo = {};

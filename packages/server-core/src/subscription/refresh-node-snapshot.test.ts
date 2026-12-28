@@ -496,6 +496,36 @@ describe("refreshNodeSnapshot", () => {
     });
   });
 
+  it.each([
+    { provider: false, headers: {} },
+    { provider: false, headers: { "subscription-userinfo": "invalid" } },
+    { provider: true, headers: undefined },
+    { provider: true, headers: {} },
+  ])("keeps cached usage out of totals without fresh usage ($provider, $headers)", async ({ provider, headers }) => {
+    const cached = { total: 50000, expire: 1800000000 };
+    const result = await refreshNodeSnapshot({
+      config: {
+        sources: [
+          { id: "a", type: "url", content: "https://a.example.com/sub" },
+          {
+            id: "b", type: "url", content: "https://b.example.com/sub",
+            userinfoUserAgent: "Usage UA", useProxyProviders: provider, subscriptionUserInfo: cached,
+          },
+        ],
+      },
+      urls: [],
+      storedNodes: [],
+      fetchUrlNodes: vi.fn()
+        .mockResolvedValueOnce({
+          ok: true, nodes: [node], headers: { "subscription-userinfo": "total=100000; expire=1900000000" },
+        })
+        .mockResolvedValueOnce({ ok: false, nodes: [], error: "offline" }),
+      fetchUrlUserInfo: vi.fn().mockResolvedValue(headers),
+    });
+    expect(result.savedSources[1].subscriptionUserInfo).toEqual(cached);
+    expect(result.subscriptionInfo).toMatchObject({ total: 100000, expire: 1900000000 });
+  });
+
   it("aggregates multiple userinfoUrl sources once each", async () => {
     const fetchUrlNodes = vi
       .fn()
